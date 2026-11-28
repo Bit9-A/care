@@ -78,6 +78,45 @@ FACILITY_TYPES = [
 REVERSE_FACILITY_TYPES = reverse_choices(FACILITY_TYPES)
 REVERSE_REVERSE_FACILITY_TYPES = {v: k for k, v in REVERSE_FACILITY_TYPES.items()}
 
+
+class FacilityClassification(models.IntegerChoices):
+    TYPE_1 = 1, "Tipo I"
+    TYPE_2 = 2, "Tipo II"
+    TYPE_3 = 3, "Tipo III"
+    TYPE_4 = 4, "Tipo IV"
+
+
+# Facility types carrying the Venezuelan public-network complexity
+# classification ("clasificación por nivel de complejidad" Tipo I-IV, MPPS).
+# Applies to hospitals and the Consultorio Popular (CPT) ambulatory type.
+# Excluded by policy: 910 Instituto Autónomo Hospitalario — decided by user.
+# Mirrored by id in care_fe/src/types/facility/facility.ts
+# CLASSIFIED_FACILITY_TYPE_IDS — keep in sync.
+CLASSIFIED_FACILITY_TYPES = frozenset(
+    {
+        2,  # Hospital Privado
+        6,  # Hospital Penitenciario
+        804,  # Consultorio Popular (CPT)
+        830,  # Hospital Municipal
+        860,  # Hospital Regional
+        870,  # Hospital Universitario
+        900,  # Hospital General
+        920,  # Hospital
+        1100,  # Hospital de Especialidades
+        1200,  # Hospital Pediátrico
+        1300,  # Hospital Gineco-Obstétrico
+        1400,  # Hospital Mental
+        1600,  # Hospital Militar
+    }
+)
+
+REVERSE_FACILITY_CLASSIFICATIONS = reverse_choices(
+    list(FacilityClassification.choices)
+)
+FACILITY_CLASSIFICATION_ID_BY_LABEL = {
+    label: id_ for id_, label in REVERSE_FACILITY_CLASSIFICATIONS.items()
+}
+
 DOCTOR_TYPES = [
     (1, "Medicina General"),
     (2, "Neumonología"),
@@ -153,6 +192,9 @@ class Facility(BaseModel):
     is_active = models.BooleanField(default=True)
     verified = models.BooleanField(default=False)
     facility_type = models.IntegerField(choices=FACILITY_TYPES)
+    classification = models.IntegerField(
+        choices=FacilityClassification.choices, null=True, blank=True
+    )
     features = ArrayField(
         models.SmallIntegerField(choices=FacilityFeature),
         blank=True,

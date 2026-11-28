@@ -27,6 +27,9 @@ from care.emr.resources.invoice.default_expression_evaluator import (
 from care.emr.resources.organization.spec import OrganizationReadSpec
 from care.emr.resources.permissions import FacilityPermissionsMixin
 from care.facility.models import (
+    CLASSIFIED_FACILITY_TYPES,
+    FACILITY_CLASSIFICATION_ID_BY_LABEL,
+    REVERSE_FACILITY_CLASSIFICATIONS,
     REVERSE_FACILITY_TYPES,
     REVERSE_REVERSE_FACILITY_TYPES,
     Facility,
@@ -106,6 +109,7 @@ class FacilityBaseSpec(FacilityBareMinimumSpec):
     phone_number: str
     middleware_address: str | None = None
     facility_type: str
+    classification: str | None = None
     is_public: bool
 
 
@@ -142,6 +146,35 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
             raise ValueError(err)
         return v
 
+    @field_validator("classification")
+    @classmethod
+    def validate_classification(cls, v):
+        # Treat empty/blank strings as missing so the cross-field validator
+        # decides between "required" (classified types) and silent clear.
+        if not v or not v.strip():
+            return None
+        if v not in FACILITY_CLASSIFICATION_ID_BY_LABEL:
+            valid = ", ".join(sorted(FACILITY_CLASSIFICATION_ID_BY_LABEL.keys()))
+            err = f"Invalid facility classification '{v}'. Valid options are: {valid}"
+            raise ValueError(err)
+        return v
+
+    @model_validator(mode="after")
+    def enforce_classification_requirements(self):
+        # NOTE: also mutates classification (silent clear) for non-classified
+        # facility types, per product decision.
+        facility_type_id = REVERSE_REVERSE_FACILITY_TYPES[self.facility_type]
+        if facility_type_id in CLASSIFIED_FACILITY_TYPES:
+            if not self.classification:
+                raise ValueError(
+                    "Facility classification is required for this facility type"
+                )
+        elif self.classification:
+            # Classification does not apply to this facility type; drop it
+            # instead of erroring so stale payloads from clients are tolerated.
+            self.classification = None
+        return self
+
     @field_validator("name")
     @classmethod
     def validate_name_uniqueness(cls, v, info: ValidationInfo):
@@ -171,6 +204,11 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
             external_id=self.geo_organization, org_type="govt"
         ).first()
         obj.facility_type = REVERSE_REVERSE_FACILITY_TYPES[self.facility_type]
+        obj.classification = (
+            FACILITY_CLASSIFICATION_ID_BY_LABEL[self.classification]
+            if self.classification
+            else None
+        )
 
 
 class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
@@ -188,6 +226,9 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
         mapping["id"] = obj.external_id
         mapping["read_cover_image_url"] = obj.read_cover_image_url()
         mapping["facility_type"] = REVERSE_FACILITY_TYPES[obj.facility_type]
+        mapping["classification"] = REVERSE_FACILITY_CLASSIFICATIONS.get(
+            obj.classification
+        )
         if obj.geo_organization:
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization
@@ -309,6 +350,9 @@ class FacilityMinimalReadSpec(FacilityBaseSpec):
         mapping["id"] = obj.external_id
         mapping["read_cover_image_url"] = obj.read_cover_image_url()
         mapping["facility_type"] = REVERSE_FACILITY_TYPES[obj.facility_type]
+        mapping["classification"] = REVERSE_FACILITY_CLASSIFICATIONS.get(
+            obj.classification
+        )
         if obj.geo_organization:
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization

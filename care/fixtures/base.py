@@ -30,7 +30,13 @@ from care.emr.resources.location.spec import (
 )
 from care.emr.resources.location.spec import StatusChoices as LocationStatusChoices
 from care.emr.resources.patient.spec import BloodGroupChoices, GenderChoices
-from care.facility.models.facility import REVERSE_FACILITY_TYPES, FacilityFeature
+from care.facility.models.facility import (
+    CLASSIFIED_FACILITY_TYPES,
+    REVERSE_FACILITY_CLASSIFICATIONS,
+    REVERSE_FACILITY_TYPES,
+    REVERSE_REVERSE_FACILITY_TYPES,
+    FacilityFeature,
+)
 from care.fixtures.constants import build_price_components
 
 
@@ -140,6 +146,13 @@ class CareFixtureBase:
             "features": [choice([f.value for f in FacilityFeature])],
             **kwargs,
         }
+        facility_type_id = REVERSE_REVERSE_FACILITY_TYPES[data["facility_type"]]
+        data.setdefault(
+            "classification",
+            choice(list(REVERSE_FACILITY_CLASSIFICATIONS.values()))
+            if facility_type_id in CLASSIFIED_FACILITY_TYPES
+            else None,
+        )
         return self.post(reverse("facility-list"), data)
 
     def get_facility_organizations(self, facility_id):
