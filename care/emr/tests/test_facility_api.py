@@ -38,7 +38,7 @@ class TestFacilityViewSet(CareAPITestBase):
             user=self.superuser,
             name="Test Facility",
             facility_type=2,
-            pincode=123456,
+            pincode=3101,
         )
         self.client.force_authenticate(user=self.superuser)
         self.base_url = reverse("facility-list")
@@ -56,7 +56,7 @@ class TestFacilityViewSet(CareAPITestBase):
             "facility_type": HOSPITAL_TYPE_LABEL,
             "classification": REVERSE_FACILITY_CLASSIFICATIONS[1],
             "address": "Test Address",
-            "pincode": 123456,
+            "pincode": 3101,
             "phone_number": "+911234567890",
             "is_public": True,
             "geo_organization": str(self.geo_organization.external_id),
