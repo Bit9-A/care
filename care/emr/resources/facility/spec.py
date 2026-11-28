@@ -33,6 +33,7 @@ from care.facility.models import (
     REVERSE_FACILITY_TYPES,
     REVERSE_REVERSE_FACILITY_TYPES,
     Facility,
+    Specialty,
 )
 
 
@@ -136,6 +137,7 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
     geo_organization: UUID4
     features: list[int]
     print_templates: list[PrintTemplate] = []
+    specialties: list[UUID4] = []
 
     @field_validator("facility_type")
     @classmethod
@@ -175,6 +177,41 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
             self.classification = None
         return self
 
+    @field_validator("specialties")
+    @classmethod
+    def validate_specialties(cls, v, info: ValidationInfo):
+        if not v:
+            return v
+
+        active_ids = set(
+            Specialty.objects.filter(external_id__in=v, is_active=True).values_list(
+                "external_id", flat=True
+            )
+        )
+        if all(specialty_id in active_ids for specialty_id in v):
+            return v
+
+        # A facility may keep referencing a specialty that was retired after it
+        # was linked, so that a GET -> PUT round-trip does not break.
+        obj = (info.context or {}).get("object")
+        linked_ids = set()
+        if obj is not None and obj.pk:
+            linked_ids = set(
+                Specialty.objects.filter(
+                    external_id__in=v, facilities__id=obj.pk
+                ).values_list("external_id", flat=True)
+            )
+
+        if any(
+            specialty_id not in active_ids and specialty_id not in linked_ids
+            for specialty_id in v
+        ):
+            # Deliberately generic: do not reveal which ids exist before
+            # authorization runs.
+            raise ValueError("Some specialties are unknown or inactive")
+
+        return v
+
     @field_validator("name")
     @classmethod
     def validate_name_uniqueness(cls, v, info: ValidationInfo):
@@ -209,6 +246,14 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
             if self.classification
             else None
         )
+        # Guarded on the field being present in the payload so a partial update
+        # that does not mention specialties leaves the M2M untouched.
+        if "specialties" in self.model_fields_set:
+            obj._specialty_ids = list(  # noqa: SLF001
+                Specialty.objects.filter(external_id__in=self.specialties).values_list(
+                    "id", flat=True
+                )
+            )
 
 
 class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
@@ -217,9 +262,11 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
     read_cover_image_url: str
     geo_organization: dict = {}
     created_by: dict | None = None
+    specialties: list[dict] = []
 
     @classmethod
     def perform_extra_serialization(cls, mapping, obj):
+        from care.emr.resources.specialty.spec import SpecialtyReadSpec
         from care.emr.resources.user.spec import UserSpec
 
         super().perform_extra_serialization(mapping, obj)
@@ -229,6 +276,10 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
         mapping["classification"] = REVERSE_FACILITY_CLASSIFICATIONS.get(
             obj.classification
         )
+        mapping["specialties"] = [
+            SpecialtyReadSpec.serialize(specialty).to_json()
+            for specialty in obj.specialties.all()
+        ]
         if obj.geo_organization:
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization

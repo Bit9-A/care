@@ -100,6 +100,7 @@ from care.emr.api.viewsets.scheduling.token_category import TokenCategoryViewSet
 from care.emr.api.viewsets.scheduling.token_queue import TokenQueueViewSet
 from care.emr.api.viewsets.scheduling.token_sub_queue import TokenSubQueueViewSet
 from care.emr.api.viewsets.service_request import ServiceRequestViewSet
+from care.emr.api.viewsets.specialty import SpecialtyViewSet
 from care.emr.api.viewsets.specimen import SpecimenViewSet
 from care.emr.api.viewsets.specimen_definition import SpecimenDefinitionViewSet
 from care.emr.api.viewsets.tag_config import TagConfigViewSet
@@ -215,6 +216,7 @@ resource_nested_router.register(
 )
 
 router.register("facility", FacilityViewSet, basename="facility")
+router.register("specialty", SpecialtyViewSet, basename="specialty")
 
 router.register("getallfacilities", AllFacilityViewSet, basename="getallfacilities")
 facility_nested_router = NestedSimpleRouter(router, r"facility", lookup="facility")

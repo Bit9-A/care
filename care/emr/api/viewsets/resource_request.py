@@ -88,6 +88,13 @@ class ResourceRequestViewSet(EMRModelViewSet):
                 "related_patient",
                 "assigned_to",
             )
+            # Facility payloads embed their specialties, so prefetch them to
+            # avoid two extra queries per serialized facility.
+            .prefetch_related(
+                "origin_facility__specialties",
+                "approving_facility__specialties",
+                "assigned_facility__specialties",
+            )
             .order_by("-created_date")
         )
         if self.request.user.is_superuser:

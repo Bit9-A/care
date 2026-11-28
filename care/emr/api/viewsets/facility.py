@@ -1,3 +1,4 @@
+from django.db import transaction
 from django.db.models import Q
 from django.utils.decorators import method_decorator
 from django_filters import CharFilter, FilterSet, NumberFilter
@@ -85,7 +86,7 @@ class FacilityViewSet(EMRModelViewSet):
     filter_backends = [DjangoFilterBackend]
 
     def get_queryset(self):
-        qs = super().get_queryset()
+        qs = super().get_queryset().prefetch_related("specialties")
         if self.request.user.is_superuser:
             return qs
         organization_ids = list(
@@ -101,6 +102,20 @@ class FacilityViewSet(EMRModelViewSet):
             )
             | Q(geo_organization_cache__overlap=organization_ids)
         )
+
+    def perform_create(self, instance):
+        specialty_ids = getattr(instance, "_specialty_ids", None)
+        with transaction.atomic():
+            super().perform_create(instance)
+            if specialty_ids is not None:
+                instance.specialties.set(specialty_ids)
+
+    def perform_update(self, instance):
+        specialty_ids = getattr(instance, "_specialty_ids", None)
+        with transaction.atomic():
+            super().perform_update(instance)
+            if specialty_ids is not None:
+                instance.specialties.set(specialty_ids)
 
     def authorize_create(self, instance):
         if not AuthorizationController.call("can_create_facility", self.request.user):

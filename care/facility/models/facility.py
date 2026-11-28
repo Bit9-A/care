@@ -200,6 +200,9 @@ class Facility(BaseModel):
         blank=True,
         null=True,
     )
+    specialties = models.ManyToManyField(
+        "facility.Specialty", blank=True, related_name="facilities"
+    )
     longitude = models.DecimalField(
         max_digits=22, decimal_places=16, null=True, blank=True
     )
