@@ -1,3 +1,5 @@
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from pydantic import ValidationError as PydanticValidationError
 from rest_framework import status
@@ -308,3 +310,107 @@ class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
 
         listing = self.client.get(self.facility_url)
         self.assertEqual(listing.status_code, status.HTTP_200_OK)
+
+
+class TestPublicFacilityWorkingHours(CareAPITestBase):
+    def setUp(self):
+        super().setUp()
+        self.user = self.create_super_user()
+        self.public_list_url = reverse("getallfacilities-list")
+        self.client.force_authenticate(user=None)
+
+    def create_facility(self, name, is_public=True, week=None):
+        facility = super().create_facility(
+            user=self.user,
+            name=name,
+            is_public=is_public,
+            facility_type=3,
+            pincode=3101,
+        )
+        for day in week or []:
+            FacilityWorkingHours.objects.create(facility=facility, **day)
+        return facility
+
+    def detail_url(self, facility):
+        return reverse(
+            "getallfacilities-detail",
+            kwargs={"external_id": str(facility.external_id)},
+        )
+
+    def test_public_retrieve_includes_working_hours(self):
+        facility = self.create_facility("Public Hours Facility", week=mixed_week())
+
+        response = self.client.get(self.detail_url(facility))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [day["day_of_week"] for day in response.data["working_hours"]],
+            list(range(7)),
+        )
+        self.assertEqual(
+            response.data["working_hours"][0],
+            {
+                "day_of_week": 0,
+                "is_closed": False,
+                "is_24_hours": False,
+                "open_time": "08:00",
+                "close_time": "17:00",
+            },
+        )
+        friday = response.data["working_hours"][4]
+        self.assertTrue(friday["is_24_hours"])
+        self.assertIsNone(friday["open_time"])
+        sunday = response.data["working_hours"][6]
+        self.assertTrue(sunday["is_closed"])
+        self.assertIsNone(sunday["close_time"])
+
+    def test_public_retrieve_without_hours_returns_empty_list(self):
+        facility = self.create_facility("Public No Hours Facility")
+
+        response = self.client.get(self.detail_url(facility))
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["working_hours"], [])
+
+    def test_public_list_stays_minimal(self):
+        facility = self.create_facility("Public List Facility", week=mixed_week())
+
+        response = self.client.get(self.public_list_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        item = next(
+            entry
+            for entry in response.data["results"]
+            if entry["id"] == str(facility.external_id)
+        )
+        self.assertNotIn("working_hours", item)
+
+    def test_public_list_query_count_does_not_grow(self):
+        # The list must stay minimal: adding facilities with hours must not add
+        # queries (no per-facility working-hours prefetch).
+        self.create_facility("Public Single", week=mixed_week())
+        self.assertEqual(self.client.get(self.public_list_url).status_code, 200)
+
+        with CaptureQueriesContext(connection) as single:
+            self.assertEqual(self.client.get(self.public_list_url).status_code, 200)
+
+        self.create_facility("Public Extra 1", week=mixed_week())
+        self.create_facility("Public Extra 2", week=mixed_week())
+
+        with CaptureQueriesContext(connection) as multiple:
+            self.assertEqual(self.client.get(self.public_list_url).status_code, 200)
+
+        self.assertEqual(
+            len(single.captured_queries),
+            len(multiple.captured_queries),
+            msg=f"{len(single.captured_queries)} vs {len(multiple.captured_queries)}",
+        )
+
+    def test_private_facility_detail_is_not_found(self):
+        facility = self.create_facility(
+            "Private Hours Facility", is_public=False, week=mixed_week()
+        )
+
+        response = self.client.get(self.detail_url(facility))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)

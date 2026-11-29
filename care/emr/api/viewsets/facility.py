@@ -21,6 +21,7 @@ from care.emr.resources.facility.spec import (
     FacilityInvoiceExpressionSpec,
     FacilityMinimalReadSpec,
     FacilityMonetaryCodeSpec,
+    FacilityPublicRetrieveSpec,
     FacilityReadSpec,
     FacilityRetrieveSpec,
 )
@@ -266,10 +267,16 @@ class AllFacilityViewSet(EMRModelReadOnlyViewSet):
 
     database_model = Facility
     pydantic_read_model = FacilityMinimalReadSpec
+    pydantic_retrieve_model = FacilityPublicRetrieveSpec
     filterset_class = FacilityFilters
     filter_backends = (filters.DjangoFilterBackend, drf_filters.SearchFilter)
     lookup_field = "external_id"
     search_fields = ["name"]
 
     def get_queryset(self):
-        return Facility.objects.filter(is_public=True).select_related()
+        queryset = Facility.objects.filter(is_public=True).select_related()
+        if self.action == "retrieve":
+            # Only the public detail embeds working hours; the list stays
+            # minimal and must not pay 7 extra rows per facility.
+            queryset = queryset.prefetch_related("working_hours")
+        return queryset

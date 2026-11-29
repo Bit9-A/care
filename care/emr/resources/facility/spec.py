@@ -120,6 +120,23 @@ def _format_time(value: time | None) -> str | None:
     return value.strftime("%H:%M") if value is not None else None
 
 
+def _serialize_working_hours(facility) -> list[dict]:
+    # Built as plain dicts: the read path must not run the write-side validator,
+    # so a single inconsistent row (writable through the admin, since the DB
+    # check allows closed days with times) cannot 400 the facility or a whole
+    # page of facilities. Order comes from FacilityWorkingHours.Meta.ordering.
+    return [
+        {
+            "day_of_week": row.day_of_week,
+            "is_closed": row.is_closed,
+            "is_24_hours": row.is_24_hours,
+            "open_time": _format_time(row.open_time),
+            "close_time": _format_time(row.close_time),
+        }
+        for row in facility.working_hours.all()
+    ]
+
+
 class FacilityWorkingHoursSpec(BaseModel):
     day_of_week: int = Field(ge=0, le=6)
     is_closed: bool = False
@@ -373,20 +390,7 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
             SpecialtyReadSpec.serialize(specialty).to_json()
             for specialty in obj.specialties.all()
         ]
-        # Built as plain dicts: the read path must not run the write-side
-        # validator, so a single inconsistent row (writable through the admin,
-        # since the DB check allows closed days with times) cannot 400 the whole
-        # facility or a page of facilities.
-        mapping["working_hours"] = [
-            {
-                "day_of_week": row.day_of_week,
-                "is_closed": row.is_closed,
-                "is_24_hours": row.is_24_hours,
-                "open_time": _format_time(row.open_time),
-                "close_time": _format_time(row.close_time),
-            }
-            for row in obj.working_hours.all()
-        ]
+        mapping["working_hours"] = _serialize_working_hours(obj)
         if obj.geo_organization:
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization
@@ -515,3 +519,18 @@ class FacilityMinimalReadSpec(FacilityBaseSpec):
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization
             ).to_json()
+
+
+class FacilityPublicRetrieveSpec(FacilityMinimalReadSpec):
+    """Public detail payload.
+
+    Kept out of ``FacilityMinimalReadSpec`` on purpose: the public list feeds
+    from that spec and must not pay a working-hours query per facility.
+    """
+
+    working_hours: list[FacilityWorkingHoursSpec] = []
+
+    @classmethod
+    def perform_extra_serialization(cls, mapping, obj):
+        super().perform_extra_serialization(mapping, obj)
+        mapping["working_hours"] = _serialize_working_hours(obj)
