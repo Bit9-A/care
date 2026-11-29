@@ -16,6 +16,7 @@ from care.emr.resources.inventory.product.spec import (
     ProductUpdateSpec,
     ProductWriteSpec,
 )
+from care.emr.resources.inventory.product_knowledge.spec import ProductTypeOptions
 from care.facility.models.facility import Facility
 from care.security.authorization.base import AuthorizationController
 from care.utils.shortcuts import get_object_or_404
@@ -60,9 +61,31 @@ class ProductViewSet(
         ):
             raise ValidationError("Invalid Charge Item")
 
+    def validate_medication_lot_and_expiry(self, instance):
+        """Exige número de lote y fecha de vencimiento para medicamentos."""
+        if (
+            instance.product_knowledge
+            and instance.product_knowledge.product_type
+            == ProductTypeOptions.medication.value
+        ):
+            lot_number = (
+                (instance.batch or {}).get("lot_number")
+                if isinstance(instance.batch, dict)
+                else None
+            )
+            if not lot_number or not str(lot_number).strip():
+                raise ValidationError(
+                    "El número de lote es obligatorio para medicamentos."
+                )
+            if instance.expiration_date is None:
+                raise ValidationError(
+                    "La fecha de vencimiento es obligatoria para medicamentos."
+                )
+
     def perform_create(self, instance):
         instance.facility = self.get_facility_obj()
         self.validate_charge_item_definition(instance)
+        self.validate_medication_lot_and_expiry(instance)
         if (
             instance.product_knowledge
             and instance.product_knowledge.facility
@@ -73,6 +96,7 @@ class ProductViewSet(
 
     def perform_update(self, instance):
         self.validate_charge_item_definition(instance)
+        self.validate_medication_lot_and_expiry(instance)
         return super().perform_update(instance)
 
     def authorize_create(self, instance):
