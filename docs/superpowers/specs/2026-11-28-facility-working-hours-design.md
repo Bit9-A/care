@@ -257,8 +257,11 @@ Frontend:
 ## Risks
 
 - `FacilityBaseSpec` is shared by list/minimal/read/create/update: only `email` is added
-  there (optional, blank default). `working_hours` is scoped to create/update and read
-  specs, so list payloads and public listings stay unchanged.
+  there (optional, blank default, `max_length=254`). `working_hours` is scoped to
+  create/update and read specs, so `FacilityMinimalReadSpec` and the public
+  `getallfacilities` listing stay unchanged. The authenticated facility list uses
+  `FacilityReadSpec`, so it does include `working_hours` — covered by the
+  `prefetch_related` in `FacilityViewSet.get_queryset`.
 - `docs/superpowers` lives inside the Sphinx docs tree; it is not part of the built docs
   (no `.rst` reference), so `make docs` is unaffected.
 
