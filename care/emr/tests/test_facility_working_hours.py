@@ -1,0 +1,274 @@
+from django.urls import reverse
+from pydantic import ValidationError as PydanticValidationError
+from rest_framework import status
+
+from care.emr.resources.facility.spec import FacilityCreateSpec
+from care.facility.models import Facility
+from care.facility.models.facility import REVERSE_FACILITY_TYPES
+from care.utils.tests.base import CareAPITestBase
+
+NON_CLASSIFIED_TYPE_LABEL = REVERSE_FACILITY_TYPES[3]  # "Otro"
+
+
+def open_day(day_of_week):
+    return {
+        "day_of_week": day_of_week,
+        "is_closed": False,
+        "is_24_hours": False,
+        "open_time": "08:00",
+        "close_time": "17:00",
+    }
+
+
+def seven_open_days():
+    return [open_day(day) for day in range(7)]
+
+
+def mixed_week():
+    # Monday-Thursday 08:00-17:00, Friday 24 hours, weekend closed.
+    days = [open_day(day) for day in range(4)]
+    days.append({"day_of_week": 4, "is_24_hours": True})
+    days.append({"day_of_week": 5, "is_closed": True})
+    days.append({"day_of_week": 6, "is_closed": True})
+    return days
+
+
+class FacilityPayloadMixin:
+    def setUp(self):
+        super().setUp()
+        self.geo_organization = self.create_organization(org_type="govt")
+
+    def facility_data(self, **overrides):
+        data = {
+            "name": "Working Hours Facility",
+            "description": "Test desc",
+            "facility_type": NON_CLASSIFIED_TYPE_LABEL,
+            "address": "Test Address",
+            "pincode": 3101,
+            "phone_number": "+911234567890",
+            "is_public": True,
+            "geo_organization": str(self.geo_organization.external_id),
+            "features": [],
+        }
+        data.update(overrides)
+        return data
+
+    def facility_detail_url(self, facility_id):
+        return reverse("facility-detail", kwargs={"external_id": facility_id})
+
+
+class TestFacilityWorkingHoursSpecValidation(FacilityPayloadMixin, CareAPITestBase):
+    def validate(self, **overrides):
+        return FacilityCreateSpec.model_validate(self.facility_data(**overrides))
+
+    def test_accepts_seven_unique_days(self):
+        spec = self.validate(working_hours=seven_open_days())
+        self.assertEqual(len(spec.working_hours), 7)
+        self.assertEqual(
+            [day.day_of_week for day in spec.working_hours], list(range(7))
+        )
+
+    def test_accepts_mixed_states(self):
+        spec = self.validate(working_hours=mixed_week())
+        self.assertTrue(spec.working_hours[4].is_24_hours)
+        self.assertTrue(spec.working_hours[5].is_closed)
+        self.assertIsNone(spec.working_hours[5].open_time)
+
+    def test_absent_working_hours_is_none(self):
+        spec = self.validate()
+        self.assertIsNone(spec.working_hours)
+
+    def test_accepts_empty_list(self):
+        spec = self.validate(working_hours=[])
+        self.assertEqual(spec.working_hours, [])
+
+    def test_rejects_six_days(self):
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=seven_open_days()[:6])
+        self.assertIn("exactly 7 days", str(ctx.exception))
+
+    def test_rejects_duplicate_day(self):
+        days = seven_open_days()
+        days[6] = open_day(0)
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("repeat a day of the week", str(ctx.exception))
+
+    def test_rejects_day_out_of_range(self):
+        days = seven_open_days()
+        days[0] = open_day(7)
+        with self.assertRaises(PydanticValidationError):
+            self.validate(working_hours=days)
+
+    def test_rejects_closed_with_times(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "is_closed": True}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("cannot have opening and closing times", str(ctx.exception))
+
+    def test_rejects_closed_and_24_hours(self):
+        days = seven_open_days()
+        days[0] = {"day_of_week": 0, "is_closed": True, "is_24_hours": True}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("both closed and open 24 hours", str(ctx.exception))
+
+    def test_rejects_24_hours_with_times(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "is_24_hours": True}
+        with self.assertRaises(PydanticValidationError):
+            self.validate(working_hours=days)
+
+    def test_rejects_open_day_without_times(self):
+        days = seven_open_days()
+        days[0] = {"day_of_week": 0}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("times are required", str(ctx.exception))
+
+    def test_rejects_open_day_with_only_one_time(self):
+        days = seven_open_days()
+        days[0] = {"day_of_week": 0, "open_time": "08:00"}
+        with self.assertRaises(PydanticValidationError):
+            self.validate(working_hours=days)
+
+    def test_rejects_open_after_close(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time": "18:00", "close_time": "08:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("must be after opening time", str(ctx.exception))
+
+    def test_rejects_equal_open_and_close(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time": "08:00", "close_time": "08:00"}
+        with self.assertRaises(PydanticValidationError):
+            self.validate(working_hours=days)
+
+
+class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
+    def setUp(self):
+        super().setUp()
+        self.superuser = self.create_super_user()
+        self.facility_url = reverse("facility-list")
+        self.client.force_authenticate(user=self.superuser)
+
+    def create_facility(self, **overrides):
+        return self.client.post(
+            self.facility_url, self.facility_data(**overrides), format="json"
+        )
+
+    def test_create_facility_persists_seven_rows(self):
+        response = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        facility = Facility.objects.get(external_id=response.data["id"])
+        rows = facility.working_hours.order_by("day_of_week")
+        self.assertEqual(rows.count(), 7)
+        self.assertEqual(
+            list(rows.values_list("day_of_week", flat=True)), list(range(7))
+        )
+        self.assertEqual(rows.first().open_time.strftime("%H:%M"), "08:00")
+        self.assertEqual(rows.first().close_time.strftime("%H:%M"), "17:00")
+
+    def test_create_response_includes_hours_sorted(self):
+        shuffled = list(reversed(seven_open_days()))
+        response = self.create_facility(working_hours=shuffled)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [day["day_of_week"] for day in response.data["working_hours"]],
+            list(range(7)),
+        )
+        self.assertEqual(
+            response.data["working_hours"][0],
+            {
+                "day_of_week": 0,
+                "is_closed": False,
+                "is_24_hours": False,
+                "open_time": "08:00",
+                "close_time": "17:00",
+            },
+        )
+
+    def test_create_without_hours_returns_empty_list(self):
+        response = self.create_facility()
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["working_hours"], [])
+        facility = Facility.objects.get(external_id=response.data["id"])
+        self.assertEqual(facility.working_hours.count(), 0)
+
+    def test_read_returns_mixed_states(self):
+        created = self.create_facility(working_hours=mixed_week())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        detail = self.client.get(self.facility_detail_url(created.data["id"]))
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [day["day_of_week"] for day in detail.data["working_hours"]],
+            list(range(7)),
+        )
+        friday = detail.data["working_hours"][4]
+        self.assertTrue(friday["is_24_hours"])
+        self.assertIsNone(friday["open_time"])
+        sunday = detail.data["working_hours"][6]
+        self.assertTrue(sunday["is_closed"])
+        self.assertIsNone(sunday["close_time"])
+
+    def test_create_rejects_invalid_hours(self):
+        days = seven_open_days()[:6]
+        response = self.create_facility(working_hours=days)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("exactly 7 days", str(response.data))
+
+    def test_update_replaces_all_rows(self):
+        created = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        replacement = mixed_week()
+        response = self.client.put(
+            self.facility_detail_url(created.data["id"]),
+            self.facility_data(working_hours=replacement),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        facility = Facility.objects.get(external_id=created.data["id"])
+        self.assertEqual(facility.working_hours.count(), 7)
+        self.assertEqual(facility.working_hours.filter(is_closed=True).count(), 2)
+        self.assertEqual(facility.working_hours.filter(is_24_hours=True).count(), 1)
+        self.assertEqual(
+            [day["is_closed"] for day in response.data["working_hours"]],
+            [False, False, False, False, False, True, True],
+        )
+
+    def test_update_without_field_keeps_rows(self):
+        created = self.create_facility(working_hours=mixed_week())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        response = self.client.patch(
+            self.facility_detail_url(created.data["id"]),
+            self.facility_data(description="Updated desc"),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["working_hours"]), 7)
+
+        facility = Facility.objects.get(external_id=created.data["id"])
+        self.assertEqual(facility.working_hours.count(), 7)
+        self.assertEqual(facility.working_hours.filter(is_closed=True).count(), 2)
+
+    def test_update_with_empty_list_clears_rows(self):
+        created = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        response = self.client.put(
+            self.facility_detail_url(created.data["id"]),
+            self.facility_data(working_hours=[]),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["working_hours"], [])
+
+        facility = Facility.objects.get(external_id=created.data["id"])
+        self.assertEqual(facility.working_hours.count(), 0)
