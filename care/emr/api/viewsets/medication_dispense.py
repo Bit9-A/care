@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.db.models import Count, Q
+from django.utils import timezone
 from django_filters import rest_framework as filters
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
@@ -40,6 +41,7 @@ from care.emr.resources.medication.dispense.spec import (
     MEDICATION_DISPENSE_CANCELLED_STATUSES,
     MedicationDispenseReadSpec,
     MedicationDispenseRetrieveSpec,
+    MedicationDispenseStatus,
     MedicationDispenseUpdateSpec,
     MedicationDispenseWriteSpec,
 )
@@ -104,8 +106,21 @@ class MedicationDispenseViewSet(
             instance.order = order
             self.create_with_inventory_lock(instance)
 
+    def validate_product_not_expired(self, product):
+        """Rechaza la dispensación si el lote tiene fecha de vencimiento pasada."""
+        if product.expiration_date is None:
+            return
+        expiry_date = (
+            timezone.localtime(product.expiration_date).date()
+            if timezone.is_aware(product.expiration_date)
+            else product.expiration_date.date()
+        )
+        if expiry_date < timezone.localdate():
+            raise ValidationError("No se puede dispensar un lote vencido.")
+
     def create_with_inventory_lock(self, instance):
         with InventoryItemLock(instance.item):
+            self.validate_product_not_expired(instance.item.product)
             net_content = instance.item.net_content
             if Decimal(net_content) < Decimal(instance.quantity):
                 raise ValidationError("Inventory item does not have enough stock")
@@ -204,6 +219,19 @@ class MedicationDispenseViewSet(
             if current_obj.order_id != original_order_id:
                 raise ObjectLocked
             self.validate_data(None, current_obj)
+            if (
+                current_obj.status
+                in [
+                    MedicationDispenseStatus.preparation.value,
+                    MedicationDispenseStatus.on_hold.value,
+                ]
+                and instance.status
+                in [
+                    MedicationDispenseStatus.in_progress.value,
+                    MedicationDispenseStatus.completed.value,
+                ]
+            ):
+                self.validate_product_not_expired(instance.item.product)
             if (
                 current_obj.status != instance.status
                 and instance.status in MEDICATION_DISPENSE_CANCELLED_STATUSES

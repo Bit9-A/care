@@ -1,6 +1,8 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.urls import reverse
+from django.utils import timezone
 from model_bakery import baker
 
 from care.emr.models.charge_item_definition import ChargeItemDefinition
@@ -1094,3 +1096,48 @@ class MedicationDispenseAPITestCase(CareAPITestBase):
                 self.assertEqual(result["count"], 2)
             elif result["encounter"]["id"] == str(another_encounter.external_id):
                 self.assertEqual(result["count"], 1)
+
+    def test_reject_expired_product_dispense(self):
+        """Rechaza la dispensación de un lote cuya fecha de vencimiento ya pasó."""
+        self.product.expiration_date = timezone.now() - timedelta(days=2)
+        self.product.save(update_fields=["expiration_date"])
+        self.client.force_authenticate(user=self.superuser)
+        initial_count = MedicationDispense.objects.count()
+        initial_stock = self.inventory_item.net_content
+        data = self.generate_medication_dispense_data()
+        response = self.client.post(self.generate_base_url(), data, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(MedicationDispense.objects.count(), initial_count)
+        self.inventory_item.refresh_from_db()
+        self.assertEqual(self.inventory_item.net_content, initial_stock)
+        self.assertIn("vencido", str(response.data).lower())
+
+    def test_allow_dispense_on_expiry_day_and_without_expiry(self):
+        """Permite dispensar un lote que vence hoy o sin fecha registrada."""
+        self.client.force_authenticate(user=self.superuser)
+        self.product.expiration_date = timezone.now()
+        self.product.save(update_fields=["expiration_date"])
+        res_today = self.client.post(
+            self.generate_base_url(),
+            self.generate_medication_dispense_data(quantity=5),
+            format="json",
+        )
+        self.assertEqual(res_today.status_code, 200)
+
+        self.product.expiration_date = None
+        self.product.save(update_fields=["expiration_date"])
+        res_none = self.client.post(
+            self.generate_base_url(),
+            self.generate_medication_dispense_data(quantity=5),
+            format="json",
+        )
+        self.assertEqual(res_none.status_code, 200)
+
+    def test_allow_valid_future_product_dispense(self):
+        """Permite dispensar un lote con fecha de vencimiento vigente."""
+        self.product.expiration_date = timezone.now() + timedelta(days=30)
+        self.product.save(update_fields=["expiration_date"])
+        self.client.force_authenticate(user=self.superuser)
+        data = self.generate_medication_dispense_data()
+        response = self.client.post(self.generate_base_url(), data, format="json")
+        self.assertEqual(response.status_code, 200)
