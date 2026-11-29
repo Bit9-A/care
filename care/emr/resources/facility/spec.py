@@ -114,6 +114,12 @@ class PrintTemplate(BaseModel):
 WORKING_DAYS_COUNT = 7
 
 
+def _format_time(value: time | None) -> str | None:
+    # Minute precision ("08:00") is what the frontend time inputs round-trip,
+    # and what the API contract documents.
+    return value.strftime("%H:%M") if value is not None else None
+
+
 class FacilityWorkingHoursSpec(BaseModel):
     day_of_week: int = Field(ge=0, le=6)
     is_closed: bool = False
@@ -139,9 +145,7 @@ class FacilityWorkingHoursSpec(BaseModel):
 
     @field_serializer("open_time", "close_time")
     def serialize_time(self, value: time | None) -> str | None:
-        # Minute precision ("08:00") is what the frontend time inputs
-        # round-trip, and what the API contract documents.
-        return value.strftime("%H:%M") if value is not None else None
+        return _format_time(value)
 
     def to_row(self) -> dict:
         return {
@@ -160,7 +164,9 @@ class FacilityBaseSpec(FacilityBareMinimumSpec):
     pincode: int
     address: str
     phone_number: str
-    email: str | None = None
+    # Bounded to the DB column size so an oversized address is a 400 and never
+    # a DataError on insert.
+    email: str | None = Field(default=None, max_length=254)
     middleware_address: str | None = None
     facility_type: str
     classification: str | None = None
@@ -336,9 +342,9 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
                     "id", flat=True
                 )
             )
-        if "working_hours" in self.model_fields_set:
+        if "working_hours" in self.model_fields_set and self.working_hours is not None:
             obj._working_hours = [  # noqa: SLF001
-                entry.to_row() for entry in (self.working_hours or [])
+                entry.to_row() for entry in self.working_hours
             ]
 
 
@@ -367,15 +373,19 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
             SpecialtyReadSpec.serialize(specialty).to_json()
             for specialty in obj.specialties.all()
         ]
+        # Built as plain dicts: the read path must not run the write-side
+        # validator, so a single inconsistent row (writable through the admin,
+        # since the DB check allows closed days with times) cannot 400 the whole
+        # facility or a page of facilities.
         mapping["working_hours"] = [
-            FacilityWorkingHoursSpec(
-                day_of_week=row.day_of_week,
-                is_closed=row.is_closed,
-                is_24_hours=row.is_24_hours,
-                open_time=row.open_time,
-                close_time=row.close_time,
-            ).model_dump(mode="json")
-            for row in sorted(obj.working_hours.all(), key=lambda r: r.day_of_week)
+            {
+                "day_of_week": row.day_of_week,
+                "is_closed": row.is_closed,
+                "is_24_hours": row.is_24_hours,
+                "open_time": _format_time(row.open_time),
+                "close_time": _format_time(row.close_time),
+            }
+            for row in obj.working_hours.all()
         ]
         if obj.geo_organization:
             mapping["geo_organization"] = OrganizationReadSpec.serialize(

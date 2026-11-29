@@ -3,7 +3,7 @@ from pydantic import ValidationError as PydanticValidationError
 from rest_framework import status
 
 from care.emr.resources.facility.spec import FacilityCreateSpec
-from care.facility.models import Facility
+from care.facility.models import Facility, FacilityWorkingHours
 from care.facility.models.facility import REVERSE_FACILITY_TYPES
 from care.utils.tests.base import CareAPITestBase
 
@@ -242,6 +242,22 @@ class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
             [False, False, False, False, False, True, True],
         )
 
+    def test_update_with_null_keeps_rows(self):
+        created = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        # Explicit JSON null means "not provided", not "clear".
+        response = self.client.put(
+            self.facility_detail_url(created.data["id"]),
+            self.facility_data(working_hours=None),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data["working_hours"]), 7)
+
+        facility = Facility.objects.get(external_id=created.data["id"])
+        self.assertEqual(facility.working_hours.count(), 7)
+
     def test_update_without_field_keeps_rows(self):
         created = self.create_facility(working_hours=mixed_week())
         self.assertEqual(created.status_code, status.HTTP_200_OK)
@@ -272,3 +288,23 @@ class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
 
         facility = Facility.objects.get(external_id=created.data["id"])
         self.assertEqual(facility.working_hours.count(), 0)
+
+    def test_read_tolerates_inconsistent_rows(self):
+        created = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        # The DB check allows a closed day with times, so such a row can exist
+        # (admin, shell). Reading must not 400 on it.
+        FacilityWorkingHours.objects.filter(
+            facility__external_id=created.data["id"], day_of_week=0
+        ).update(is_closed=True)
+
+        detail = self.client.get(self.facility_detail_url(created.data["id"]))
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        monday = detail.data["working_hours"][0]
+        self.assertTrue(monday["is_closed"])
+        self.assertEqual(monday["open_time"], "08:00")
+        self.assertEqual(monday["close_time"], "17:00")
+
+        listing = self.client.get(self.facility_url)
+        self.assertEqual(listing.status_code, status.HTTP_200_OK)
