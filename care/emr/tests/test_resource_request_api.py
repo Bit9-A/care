@@ -1,6 +1,9 @@
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from care.emr.models.resource_request import ResourceRequest, ResourceRequestComment
+from care.facility.models import FacilityWorkingHours
 from care.utils.tests.base import CareAPITestBase
 
 
@@ -117,6 +120,34 @@ class TestResourceRequestViewSet(CareAPITestBase):
         res = self.client.get(self.base_url, {"title": "Unique"})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(res.data["results"]), 1)
+
+    def test_list_query_count_does_not_grow_with_rows(self):
+        # Facility payloads embed working hours and specialties; both must be
+        # prefetched, so serializing more rows must not add queries.
+        FacilityWorkingHours.objects.create(
+            facility=self.facility,
+            day_of_week=0,
+            open_time="08:00",
+            close_time="17:00",
+        )
+        self.create_resource_request(title="Single")
+
+        # Warm up one-time per-process caches before measuring.
+        self.assertEqual(self.client.get(self.base_url).status_code, 200)
+
+        with CaptureQueriesContext(connection) as single:
+            self.assertEqual(self.client.get(self.base_url).status_code, 200)
+
+        for index in range(2):
+            self.create_resource_request(title=f"Extra {index}")
+        with CaptureQueriesContext(connection) as multiple:
+            self.assertEqual(self.client.get(self.base_url).status_code, 200)
+
+        self.assertEqual(
+            len(single.captured_queries),
+            len(multiple.captured_queries),
+            msg=f"{len(single.captured_queries)} vs {len(multiple.captured_queries)}",
+        )
 
     def test_assigned_to_without_assigned_facility(self):
         user2 = self.create_user()
