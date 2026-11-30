@@ -25,5 +25,9 @@ class InventoryItem(EMRBaseModel):
                 fields=["product", "location"],
                 condition=models.Q(deleted=False),
                 name="unique_active_inventory_product_location",
-            )
+            ),
+            models.CheckConstraint(
+                condition=models.Q(net_content__gte=Decimal(0)),
+                name="inventory_item_net_content_gte_0",
+            ),
         ]

@@ -3,7 +3,10 @@ Inventory Item needs to be synced to track the current availability
 The current availability can change based on the dispense and delivery in the system
 """
 
+from decimal import Decimal
+
 from django.db.models import Sum
+from rest_framework.exceptions import ValidationError
 
 from care.emr.locks.billing import InventoryItemLock
 from care.emr.models.medication_dispense import MedicationDispense
@@ -44,7 +47,7 @@ def sync_inventory_item(location=None, product=None, inventory_item=None):
             delivery_requests_incoming.aggregate(
                 total_quantity=Sum("supplied_item_quantity")
             ).get("total_quantity")
-            or 0
+            or Decimal(0)
         )
         delivery_requests_in_progress_completed = SupplyDelivery.objects.filter(
             order__origin__isnull=False,
@@ -58,19 +61,22 @@ def sync_inventory_item(location=None, product=None, inventory_item=None):
             delivery_requests_in_progress_completed.aggregate(
                 total_quantity=Sum("supplied_item_quantity")
             ).get("total_quantity")
-            or 0
+            or Decimal(0)
         )
         dispenses = (
             MedicationDispense.objects.filter(item=inventory_item)
             .exclude(status__in=MEDICATION_DISPENSE_CANCELLED_STATUSES)
             .aggregate(total_quantity=Sum("quantity"))
-        ).get("total_quantity") or 0
+        ).get("total_quantity") or Decimal(0)
 
         total_quantity = (
             delivery_requests_incoming_quantity
             - delivery_requests_in_progress_completed_quantity
             - dispenses
         )
+
+        if Decimal(total_quantity) < Decimal(0):
+            raise ValidationError("Inventory item does not have enough stock")
 
         inventory_item.net_content = total_quantity
         inventory_item.save(update_fields=["net_content", "modified_date"])
