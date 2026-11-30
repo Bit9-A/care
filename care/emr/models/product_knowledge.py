@@ -18,6 +18,7 @@ class ProductKnowledge(SlugBaseModel):
     storage_guidelines = models.JSONField(default=list, null=True, blank=True)
     definitional = models.JSONField(default=dict, null=True, blank=True)
     base_unit = models.JSONField(default=dict, null=True, blank=True)
+    min_stock = models.PositiveIntegerField(null=True, blank=True)
     category = models.ForeignKey(
         "emr.ResourceCategory",
         on_delete=models.PROTECT,
