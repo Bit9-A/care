@@ -10,6 +10,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter
 from rest_framework.response import Response
+from rest_framework.throttling import UserRateThrottle
 
 from care.emr.api.viewsets.base import EMRModelViewSet
 from care.emr.locks.billing import PatientCreateLock
@@ -41,6 +42,13 @@ from care.utils.lock import ObjectLocked
 from care.utils.shortcuts import get_object_or_404
 
 
+class CedulaLookupUserThrottle(UserRateThrottle):
+    scope = "cedula_lookup"
+
+    def get_rate(self):
+        return settings.CEDULA_API_RATE_LIMIT_USER
+
+
 class PatientFilters(FilterSet):
     name = CharFilter(field_name="name", lookup_expr="icontains")
     phone_number = CharFilter(field_name="phone_number", lookup_expr="iexact")
@@ -55,6 +63,11 @@ class PatientViewSet(EMRModelViewSet):
     filterset_class = PatientFilters
     filter_backends = [DjangoFilterBackend, OrderingFilter]
     ordering_fields = ["created_date", "modified_date"]
+
+    def get_throttles(self):
+        if self.action == "cedula_lookup":
+            return [CedulaLookupUserThrottle()]
+        return super().get_throttles()
 
     def authorize_update(self, request_obj, model_instance):
         if not AuthorizationController.call(
@@ -141,6 +154,7 @@ class PatientViewSet(EMRModelViewSet):
                         patient=instance,
                         config=config,
                         value=identifier.value,
+                        is_unique=bool(config.config.get("unique", False)),
                     )
                 evaluate_patient_instance_default_values(instance)
 
@@ -186,9 +200,28 @@ class PatientViewSet(EMRModelViewSet):
                     )
                 if identifier.value:
                     identifier_obj.value = identifier.value
+                    identifier_obj.is_unique = bool(config.config.get("unique", False))
                     identifier_obj.save()
             instance.build_instance_identifiers()
             instance.save()
+
+    @staticmethod
+    def _build_exact_identifier_queryset(config, raw_value: str):
+        if config.config.get("system") == settings.CEDULA_IDENTIFIER_SYSTEM:
+            from care.emr.services.cedula_ve import normalize_ve_cedula
+
+            try:
+                canonical, _, _ = normalize_ve_cedula(raw_value)
+                return PatientIdentifier.objects.filter(
+                    Q(value__iexact=canonical) | Q(value__exact=raw_value),
+                    config=config,
+                )
+            except ValueError:
+                pass
+        return PatientIdentifier.objects.filter(
+            config=config,
+            value__exact=raw_value,
+        )
 
     class SearchRequestSpec(BaseModel):
         phone_number: str | None = None  # Old Identifier
@@ -245,9 +278,8 @@ class PatientViewSet(EMRModelViewSet):
                     config=config,
                 )[:page_size]
             else:
-                identifier_queryset = PatientIdentifier.objects.filter(
-                    config=config,
-                    value__exact=request_data.value,
+                identifier_queryset = self._build_exact_identifier_queryset(
+                    config, request_data.value
                 )
 
             queryset = Patient.objects.filter(
@@ -414,9 +446,10 @@ class PatientViewSet(EMRModelViewSet):
         if not value and request_config.config["required"]:
             raise ValidationError("Value is required")
         if value:
-            validate_identifier_config(
+            value = validate_identifier_config(
                 {"config": request_config.config, "id": request_config.external_id},
                 value,
+                obj=patient,
             )
 
         patient_identifier = PatientIdentifier.objects.filter(
@@ -424,14 +457,18 @@ class PatientViewSet(EMRModelViewSet):
         ).first()
         if patient_identifier and not value:
             patient_identifier.delete()
-        if not patient_identifier:
-            patient_identifier = PatientIdentifier.objects.create(
-                patient=patient, config=request_config, value=value
+        elif value:
+            if not patient_identifier:
+                patient_identifier = PatientIdentifier(
+                    patient=patient, config=request_config
+                )
+            patient_identifier.value = value
+            patient_identifier.is_unique = bool(
+                request_config.config.get("unique", False)
             )
-        patient_identifier.value = value
-        if request_config.facility:
-            patient_identifier.facility = request_config.facility
-        patient_identifier.save()
+            if request_config.facility:
+                patient_identifier.facility = request_config.facility
+            patient_identifier.save()
         if request_config.facility:
             patient.build_facility_identifiers(request_config.facility.id)
         else:
@@ -516,3 +553,28 @@ class PatientViewSet(EMRModelViewSet):
             ):
                 raise PermissionDenied("Cannot view facility tags")
         return {"facility": facility}
+
+    class CedulaLookupRequestSpec(BaseModel):
+        nacionalidad: str | None = None
+        cedula: str
+
+    @extend_schema(request=CedulaLookupRequestSpec)
+    @action(detail=False, methods=["POST"])
+    def cedula_lookup(self, request, *args, **kwargs):
+        if not (
+            self.request.user.is_superuser
+            or AuthorizationController.call("can_create_patient", self.request.user)
+        ):
+            raise PermissionDenied("Cannot lookup patient cedula")
+        request_data = self.CedulaLookupRequestSpec.model_validate(request.data)
+        from care.emr.services.cedula_ve import CedulaLookupService
+
+        try:
+            result = CedulaLookupService().lookup(
+                self.request.user,
+                raw_cedula=request_data.cedula,
+                nacionalidad=request_data.nacionalidad,
+            )
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        return Response(result)

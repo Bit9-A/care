@@ -264,6 +264,22 @@ MAINTAIN_FACILITY_PATIENT_NAME_IDENTIFIER = env.bool(
 
 PATIENT_NAME_MAX_LENGTH = env.int("PATIENT_NAME_MAX_LENGTH", default=75)
 
+# Venezuelan Cedula Lookup (M1)
+CEDULA_API_ENABLED = env.bool("CEDULA_API_ENABLED", default=False)
+CEDULA_API_BASE_URL = env(
+    "CEDULA_API_BASE_URL", default="https://api.cedula.com.ve/api/v1"
+)
+CEDULA_API_APP_ID = env("CEDULA_API_APP_ID", default="")
+CEDULA_API_TOKEN = env("CEDULA_API_TOKEN", default="")
+CEDULA_API_TIMEOUT_SECONDS = env.float("CEDULA_API_TIMEOUT_SECONDS", default=2.5)
+CEDULA_API_CACHE_TTL_SECONDS = env.int(
+    "CEDULA_API_CACHE_TTL_SECONDS", default=2592000
+)
+CEDULA_API_RATE_LIMIT_USER = env("CEDULA_API_RATE_LIMIT_USER", default="20/m")
+CEDULA_IDENTIFIER_SYSTEM = env(
+    "CEDULA_IDENTIFIER_SYSTEM", default="system.care.ohc.network/ve-cedula"
+)
+
 
 # Encounter Config
 

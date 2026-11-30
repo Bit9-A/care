@@ -174,6 +174,16 @@ class PatientIdentifier(EMRBaseModel):
     patient = models.ForeignKey(Patient, on_delete=models.CASCADE)
     config = models.ForeignKey(PatientIdentifierConfig, on_delete=models.CASCADE)
     value = models.CharField(max_length=1024, db_index=True)
+    is_unique = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["config", "value"],
+                condition=models.Q(deleted=False, is_unique=True),
+                name="unique_active_unique_patient_identifier",
+            )
+        ]
 
 
 class PatientIdentifierConfigCache:

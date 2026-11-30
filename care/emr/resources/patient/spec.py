@@ -81,6 +81,10 @@ class PatientBaseSpec(EMRResource):
 
 def validate_identifier_config(config, value, obj=None):
     if value:
+        if config["config"].get("system") == settings.CEDULA_IDENTIFIER_SYSTEM:
+            from care.emr.services.cedula_ve import normalize_ve_cedula
+
+            value, _, _ = normalize_ve_cedula(value)
         queryset = PatientIdentifier.objects.filter(value=value)
         if "config_obj" in config:
             queryset = queryset.filter(config=config["config_obj"])
@@ -94,6 +98,7 @@ def validate_identifier_config(config, value, obj=None):
         if config["config"]["regex"] and not re.match(config["config"]["regex"], value):
             err = f"Identifier config {config['config']['system']} is not valid"
             raise ValueError(err)
+    return value
 
 
 class PatientIdentifierConfigRequest(BaseModel):
@@ -131,7 +136,9 @@ class PatientCreateSpec(ExtensionValidator, PatientBaseSpec):
                 if identifier_config["config"]["required"] and not value:
                     err = f"Identifier config {identifier_config['config']['system']} is required"
                     raise ValueError(err)
-                validate_identifier_config(identifier_config, value)
+                configs[str(identifier_config["id"])].value = validate_identifier_config(
+                    identifier_config, value
+                )
         return self
 
     def perform_extra_deserialization(self, is_update, obj):
@@ -202,7 +209,7 @@ class PatientUpdateSpec(ExtensionValidator, PatientBaseSpec):
                 if identifier_config["config"]["required"] and not value:
                     err = f"Identifier config {identifier_config['config']['system']} is required"
                     raise ValueError(err)
-                validate_identifier_config(
+                configs[str(identifier_config["id"])].value = validate_identifier_config(
                     identifier_config, value, info.context.get("object")
                 )
         return identifiers
