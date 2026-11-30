@@ -229,6 +229,9 @@ class Facility(BaseModel):
     phone_number = models.CharField(
         max_length=14, blank=True, validators=[mobile_or_landline_number_validator]
     )
+    # Blank default keeps fixtures and existing creation paths working. The
+    # registration form enforces it; the API tolerates it being empty.
+    email = models.EmailField(blank=True, default="")
     created_by = models.ForeignKey(
         User, on_delete=models.SET_NULL, null=True, blank=True
     )

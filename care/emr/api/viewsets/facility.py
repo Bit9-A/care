@@ -21,11 +21,12 @@ from care.emr.resources.facility.spec import (
     FacilityInvoiceExpressionSpec,
     FacilityMinimalReadSpec,
     FacilityMonetaryCodeSpec,
+    FacilityPublicRetrieveSpec,
     FacilityReadSpec,
     FacilityRetrieveSpec,
 )
 from care.emr.resources.user.spec import PublicUserReadSpec, UserRetrieveSpec, UserSpec
-from care.facility.models import Facility
+from care.facility.models import Facility, FacilityWorkingHours
 from care.security.authorization import AuthorizationController
 from care.users.models import User
 from care.utils.file_uploads.cover_image import delete_cover_image, upload_cover_image
@@ -86,7 +87,7 @@ class FacilityViewSet(EMRModelViewSet):
     filter_backends = [DjangoFilterBackend]
 
     def get_queryset(self):
-        qs = super().get_queryset().prefetch_related("specialties")
+        qs = super().get_queryset().prefetch_related("specialties", "working_hours")
         if self.request.user.is_superuser:
             return qs
         organization_ids = list(
@@ -103,12 +104,38 @@ class FacilityViewSet(EMRModelViewSet):
             | Q(geo_organization_cache__overlap=organization_ids)
         )
 
+    def _sync_working_hours(self, instance, replace=False):
+        """Write the validated working hours of the payload, if provided.
+
+        ``_working_hours`` is stashed by ``FacilityCreateSpec`` only when the
+        payload mentions the field, so ``None`` means "leave rows untouched".
+        A provided list replaces every row; ``[]`` clears them.
+        """
+        working_hours = getattr(instance, "_working_hours", None)
+        if working_hours is None:
+            return
+        if replace:
+            instance.working_hours.all().delete()
+        if working_hours:
+            FacilityWorkingHours.objects.bulk_create(
+                [
+                    FacilityWorkingHours(facility=instance, **row)
+                    for row in working_hours
+                ]
+            )
+        # The response is serialized from this same instance, so drop the rows
+        # that were prefetched before the sync.
+        prefetched = getattr(instance, "_prefetched_objects_cache", None)
+        if prefetched:
+            prefetched.pop("working_hours", None)
+
     def perform_create(self, instance):
         specialty_ids = getattr(instance, "_specialty_ids", None)
         with transaction.atomic():
             super().perform_create(instance)
             if specialty_ids is not None:
                 instance.specialties.set(specialty_ids)
+            self._sync_working_hours(instance)
 
     def perform_update(self, instance):
         specialty_ids = getattr(instance, "_specialty_ids", None)
@@ -116,6 +143,7 @@ class FacilityViewSet(EMRModelViewSet):
             super().perform_update(instance)
             if specialty_ids is not None:
                 instance.specialties.set(specialty_ids)
+            self._sync_working_hours(instance, replace=True)
 
     def authorize_create(self, instance):
         if not AuthorizationController.call("can_create_facility", self.request.user):
@@ -239,10 +267,16 @@ class AllFacilityViewSet(EMRModelReadOnlyViewSet):
 
     database_model = Facility
     pydantic_read_model = FacilityMinimalReadSpec
+    pydantic_retrieve_model = FacilityPublicRetrieveSpec
     filterset_class = FacilityFilters
     filter_backends = (filters.DjangoFilterBackend, drf_filters.SearchFilter)
     lookup_field = "external_id"
     search_fields = ["name"]
 
     def get_queryset(self):
-        return Facility.objects.filter(is_public=True).select_related()
+        queryset = Facility.objects.filter(is_public=True).select_related()
+        if self.action == "retrieve":
+            # Only the public detail embeds working hours; the list stays
+            # minimal and must not pay 7 extra rows per facility.
+            queryset = queryset.prefetch_related("working_hours")
+        return queryset

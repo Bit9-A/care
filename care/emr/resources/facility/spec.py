@@ -1,8 +1,18 @@
+from datetime import time
 from typing import Literal
 
 from django.conf import settings
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_email
 from django.db.models.functions import Lower, Trim
-from pydantic import UUID4, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    UUID4,
+    BaseModel,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 from pydantic_core.core_schema import ValidationInfo
 from pydantic_extra_types.coordinate import Latitude, Longitude
 
@@ -101,6 +111,69 @@ class PrintTemplate(BaseModel):
     watermark: WatermarkConfig | None = None
 
 
+WORKING_DAYS_COUNT = 7
+
+
+def _format_time(value: time | None) -> str | None:
+    # Minute precision ("08:00") is what the frontend time inputs round-trip,
+    # and what the API contract documents.
+    return value.strftime("%H:%M") if value is not None else None
+
+
+def _serialize_working_hours(facility) -> list[dict]:
+    # Built as plain dicts: the read path must not run the write-side validator,
+    # so a single inconsistent row (writable through the admin, since the DB
+    # check allows closed days with times) cannot 400 the facility or a whole
+    # page of facilities. Order comes from FacilityWorkingHours.Meta.ordering.
+    return [
+        {
+            "day_of_week": row.day_of_week,
+            "is_closed": row.is_closed,
+            "is_24_hours": row.is_24_hours,
+            "open_time": _format_time(row.open_time),
+            "close_time": _format_time(row.close_time),
+        }
+        for row in facility.working_hours.all()
+    ]
+
+
+class FacilityWorkingHoursSpec(BaseModel):
+    day_of_week: int = Field(ge=0, le=6)
+    is_closed: bool = False
+    is_24_hours: bool = False
+    open_time: time | None = None
+    close_time: time | None = None
+
+    @model_validator(mode="after")
+    def validate_schedule(self):
+        if self.is_closed and self.is_24_hours:
+            raise ValueError("A day cannot be both closed and open 24 hours")
+        if self.is_closed or self.is_24_hours:
+            if self.open_time is not None or self.close_time is not None:
+                raise ValueError(
+                    "Closed or 24 hour days cannot have opening and closing times"
+                )
+            return self
+        if self.open_time is None or self.close_time is None:
+            raise ValueError("Opening and closing times are required for open days")
+        if self.open_time >= self.close_time:
+            raise ValueError("Closing time must be after opening time")
+        return self
+
+    @field_serializer("open_time", "close_time")
+    def serialize_time(self, value: time | None) -> str | None:
+        return _format_time(value)
+
+    def to_row(self) -> dict:
+        return {
+            "day_of_week": self.day_of_week,
+            "is_closed": self.is_closed,
+            "is_24_hours": self.is_24_hours,
+            "open_time": self.open_time,
+            "close_time": self.close_time,
+        }
+
+
 class FacilityBaseSpec(FacilityBareMinimumSpec):
     description: str
     longitude: Longitude | None = None
@@ -108,10 +181,26 @@ class FacilityBaseSpec(FacilityBareMinimumSpec):
     pincode: int
     address: str
     phone_number: str
+    # Bounded to the DB column size so an oversized address is a 400 and never
+    # a DataError on insert.
+    email: str | None = Field(default=None, max_length=254)
     middleware_address: str | None = None
     facility_type: str
     classification: str | None = None
     is_public: bool
+
+    @field_validator("email")
+    @classmethod
+    def validate_email_format(cls, v):
+        # `email-validator` is not a dependency, so validate with Django's
+        # helper instead of adding it. Blank means "not reported yet".
+        if not v:
+            return v
+        try:
+            validate_email(v)
+        except DjangoValidationError as e:
+            raise ValueError("Invalid email address") from e
+        return v
 
 
 DISCOUNT_CODE_COUNT_LIMIT = 100
@@ -138,6 +227,22 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
     features: list[int]
     print_templates: list[PrintTemplate] = []
     specialties: list[UUID4] = []
+    # None means "not provided" (leave rows untouched on update), [] means an
+    # explicit clear.
+    working_hours: list[FacilityWorkingHoursSpec] | None = None
+
+    @field_validator("working_hours")
+    @classmethod
+    def validate_working_hours(cls, v):
+        if not v:
+            return v
+        days = [entry.day_of_week for entry in v]
+        if len(days) != WORKING_DAYS_COUNT:
+            err = f"Working hours must include exactly {WORKING_DAYS_COUNT} days"
+            raise ValueError(err)
+        if len(set(days)) != len(days):
+            raise ValueError("Working hours cannot repeat a day of the week")
+        return v
 
     @field_validator("facility_type")
     @classmethod
@@ -254,6 +359,10 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
                     "id", flat=True
                 )
             )
+        if "working_hours" in self.model_fields_set and self.working_hours is not None:
+            obj._working_hours = [  # noqa: SLF001
+                entry.to_row() for entry in self.working_hours
+            ]
 
 
 class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
@@ -263,6 +372,7 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
     geo_organization: dict = {}
     created_by: dict | None = None
     specialties: list[dict] = []
+    working_hours: list[FacilityWorkingHoursSpec] = []
 
     @classmethod
     def perform_extra_serialization(cls, mapping, obj):
@@ -280,6 +390,7 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
             SpecialtyReadSpec.serialize(specialty).to_json()
             for specialty in obj.specialties.all()
         ]
+        mapping["working_hours"] = _serialize_working_hours(obj)
         if obj.geo_organization:
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization
@@ -408,3 +519,18 @@ class FacilityMinimalReadSpec(FacilityBaseSpec):
             mapping["geo_organization"] = OrganizationReadSpec.serialize(
                 obj.geo_organization
             ).to_json()
+
+
+class FacilityPublicRetrieveSpec(FacilityMinimalReadSpec):
+    """Public detail payload.
+
+    Kept out of ``FacilityMinimalReadSpec`` on purpose: the public list feeds
+    from that spec and must not pay a working-hours query per facility.
+    """
+
+    working_hours: list[FacilityWorkingHoursSpec] = []
+
+    @classmethod
+    def perform_extra_serialization(cls, mapping, obj):
+        super().perform_extra_serialization(mapping, obj)
+        mapping["working_hours"] = _serialize_working_hours(obj)
