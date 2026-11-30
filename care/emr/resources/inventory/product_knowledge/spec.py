@@ -1,6 +1,6 @@
 from enum import Enum
 
-from pydantic import UUID4, BaseModel
+from pydantic import UUID4, BaseModel, Field
 
 from care.emr.models.product_knowledge import ProductKnowledge
 from care.emr.models.resource_category import ResourceCategory
@@ -102,6 +102,7 @@ class BaseProductKnowledgeSpec(EMRResource):
     product_type: ProductTypeOptions
     code: Coding | None = None
     base_unit: ValueSetBoundCoding[CARE_UCUM_UNITS.slug]
+    min_stock: int | None = Field(default=None, ge=0, le=2147483647)
     name: str
     names: list[ProductName] | None = None
     storage_guidelines: list[StorageGuideline] | None = None
@@ -116,6 +117,8 @@ class ProductKnowledgeUpdateSpec(BaseProductKnowledgeSpec):
         if self.category:
             obj.category = ResourceCategory.objects.get(slug=self.category)
         obj.slug = self.slug_value
+        if "min_stock" in self.model_fields_set:
+            obj.min_stock = self.min_stock
 
 
 class ProductKnowledgeWriteSpec(ProductKnowledgeUpdateSpec):

@@ -545,3 +545,77 @@ class ProductAPITest(CareAPITestBase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(len(response.data["results"]), 1)
         self.assertEqual(response.data["results"][0]["id"], str(product_1.external_id))
+
+    def test_reject_medication_product_without_lot_number(self):
+        """Rechaza crear un medicamento sin número de lote."""
+        self.client.force_authenticate(user=self.superuser)
+        data = self.product_data(
+            self.product_knowledge.slug, self.charge_item_definition.slug
+        )
+        data["batch"] = {"lot_number": "   "}
+        response = self.client.post(
+            self.get_base_url(facility=self.facility.external_id),
+            data,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("lote", str(response.data).lower())
+
+    def test_reject_medication_product_without_expiration_date(self):
+        """Rechaza crear un medicamento sin fecha de vencimiento."""
+        self.client.force_authenticate(user=self.superuser)
+        data = self.product_data(
+            self.product_knowledge.slug, self.charge_item_definition.slug
+        )
+        data["expiration_date"] = None
+        response = self.client.post(
+            self.get_base_url(facility=self.facility.external_id),
+            data,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("vencimiento", str(response.data).lower())
+
+    def test_reject_medication_product_update_with_blank_lot_number(self):
+        """Rechaza actualizar un medicamento dejando su número de lote vacío."""
+        self.client.force_authenticate(user=self.superuser)
+        product = self.create_product(
+            facility=self.facility,
+            product_knowledge=self.product_knowledge,
+            charge_item_definition=self.charge_item_definition,
+            status=ProductStatusOptions.active.value,
+        )
+        data = self.product_data(
+            self.product_knowledge.slug, self.charge_item_definition.slug
+        )
+        data["batch"] = {"lot_number": "   "}
+        response = self.client.put(
+            self.get_details_url(
+                product=product.external_id, facility=self.facility.external_id
+            ),
+            data,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("lote", str(response.data).lower())
+
+    def test_allow_consumable_product_without_lot_and_expiry(self):
+        """Permite crear un consumible sin número de lote ni fecha de vencimiento."""
+        self.client.force_authenticate(user=self.superuser)
+        consumable_pk = baker.make(
+            "emr.ProductKnowledge",
+            facility=self.facility,
+            slug=f"f-{self.facility.external_id}-consumable-knowledge",
+            name="Consumable Knowledge",
+            status=ProductKnowledgeStatusOptions.active.value,
+            product_type=ProductTypeOptions.consumable.value,
+        )
+        data = self.product_data(consumable_pk.slug, self.charge_item_definition.slug)
+        data["batch"] = None
+        data["expiration_date"] = None
+        response = self.client.post(
+            self.get_base_url(facility=self.facility.external_id),
+            data,
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)

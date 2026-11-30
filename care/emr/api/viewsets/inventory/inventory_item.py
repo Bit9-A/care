@@ -1,4 +1,5 @@
-from django.db.models import Q
+from django.db.models import Q, Value
+from django.db.models.functions import Coalesce
 from django_filters import rest_framework as filters
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter
@@ -25,7 +26,16 @@ class InventoryItemFilters(filters.FilterSet):
     )
     status = filters.CharFilter(lookup_expr="iexact")
     net_content_gt = filters.NumberFilter(field_name="net_content", lookup_expr="gt")
+    low_stock = filters.BooleanFilter(method="filter_low_stock")
     include_children = DummyBooleanFilter()
+
+    def filter_low_stock(self, queryset, name, value):
+        if value is None:
+            return queryset
+        threshold = Coalesce("product__product_knowledge__min_stock", Value(10))
+        if value:
+            return queryset.filter(net_content__lt=threshold)
+        return queryset.filter(net_content__gte=threshold)
 
 
 class InventoryItemViewSet(EMRRetrieveMixin, EMRListMixin, EMRBaseViewSet):
