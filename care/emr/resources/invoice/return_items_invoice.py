@@ -37,6 +37,14 @@ def generate_return_invoice(delivery_order: DeliveryOrder):
             delivery_order.patient_invoice = current_order.patient_invoice
             return delivery_order.patient_invoice
 
+        completed_deliveries = SupplyDelivery.objects.filter(
+            order=delivery_order,
+            status=SupplyDeliveryStatusOptions.completed.value,
+            supplied_item__charge_item_definition__isnull=False,
+        )
+        if not completed_deliveries.exists():
+            return None
+
         account = get_default_account(
             delivery_order.patient, delivery_order.destination.facility
         )
