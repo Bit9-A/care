@@ -1,9 +1,18 @@
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
+from care.emr.models.organization import Organization
 from care.emr.models.product_knowledge import ProductKnowledge
 from care.emr.models.resource_category import ResourceCategory
 from care.facility.models.facility import Facility
+
+SPNS_SUPPLIERS = [
+    ("SEFAR / Dotación MPPS", "Servicio Autónomo de Elaboraciones Farmacéuticas — Dotación oficial MPPS"),
+    ("Corposalud Táchira", "Corporación de Salud del Estado Táchira"),
+    ("MPPS — Almacén Regional", "Ministerio del Poder Popular para la Salud"),
+    ("Carga Inicial de Inventario", "Registro de existencias iniciales del establecimiento"),
+    ("Donación Humanitaria", "Donaciones institucionales / OPS / UNICEF / ONG"),
+]
 
 UCUM_TABLET = {
     "code": "{tbl}",
@@ -93,6 +102,16 @@ class Command(BaseCommand):
 
         total_created = 0
         total_updated = 0
+        suppliers_created = 0
+
+        for supplier_name, supplier_desc in SPNS_SUPPLIERS:
+            _, s_created = Organization.objects.get_or_create(
+                name=supplier_name,
+                org_type="product_supplier",
+                defaults={"active": True, "description": supplier_desc},
+            )
+            if s_created:
+                suppliers_created += 1
 
         for facility in facilities:
             with transaction.atomic():
@@ -144,6 +163,7 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"Cuadro Básico MPPS cargado en {len(facilities)} establecimiento(s): "
-                f"{total_created} creados, {total_updated} actualizados."
+                f"{total_created} creados, {total_updated} actualizados, "
+                f"{suppliers_created} proveedores institucionales creados."
             )
         )
