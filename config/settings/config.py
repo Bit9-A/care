@@ -279,6 +279,13 @@ CEDULA_API_RATE_LIMIT_USER = env("CEDULA_API_RATE_LIMIT_USER", default="20/m")
 CEDULA_IDENTIFIER_SYSTEM = env(
     "CEDULA_IDENTIFIER_SYSTEM", default="system.care.ohc.network/ve-cedula"
 )
+USER_CEDULA_REQUIRED = env.bool("USER_CEDULA_REQUIRED", default=False)
+USER_CEDULA_REQUIRE_PADRON_ONLINE = env.bool(
+    "USER_CEDULA_REQUIRE_PADRON_ONLINE", default=False
+)
+USER_CEDULA_REQUIRED_FOR_LOGIN = env.bool(
+    "USER_CEDULA_REQUIRED_FOR_LOGIN", default=False
+)
 
 
 # Encounter Config

@@ -145,11 +145,11 @@ class PatientCreateSpec(ExtensionValidator, PatientBaseSpec):
         obj.geo_organization = Organization.objects.get(
             external_id=self.geo_organization
         )
-        if self.age:
+        if self.age is not None:
             # override dob if user chooses to update age
             obj.date_of_birth = None
             obj.year_of_birth = timezone.now().date().year - self.age
-        else:
+        elif self.date_of_birth:
             obj.year_of_birth = self.date_of_birth.year
         obj._identifiers = self.identifiers  # noqa: SLF001
         obj._tags = self.tags  # noqa: SLF001

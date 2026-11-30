@@ -1,9 +1,11 @@
 import re
+from enum import Enum
 
+from django.conf import settings
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
-from pydantic import UUID4, BaseModel, Field, field_validator
+from pydantic import UUID4, BaseModel, Field, field_validator, model_validator
 
 from care.emr.models import Organization
 from care.emr.models.organization import FacilityOrganizationUser, OrganizationUser
@@ -18,6 +20,15 @@ from care.utils.shortcuts import get_object_or_404
 def is_valid_username(username):
     pattern = r"^[a-zA-Z0-9_-]{3,}$"
     return bool(re.fullmatch(pattern, username))
+
+
+class UserTypeChoices(str, Enum):
+    doctor = "doctor"
+    nurse = "nurse"
+    pharmacist = "pharmacist"
+    staff = "staff"
+    volunteer = "volunteer"
+    administrator = "administrator"
 
 
 class UserBaseSpec(EMRResource):
@@ -38,12 +49,43 @@ class UserUpdateSpec(UserBaseSpec):
     gender: GenderChoices
     phone_number: str = Field(max_length=14)
     geo_organization: UUID4 | None = None
+    user_type: UserTypeChoices | None = None
+    cedula: str | None = Field(default=None, max_length=16)
+    mpps_code: str | None = Field(default=None, max_length=50)
+    doctor_medical_council_registration: str | None = Field(default=None, max_length=255)
+    qualification: str | None = None
+
+    @field_validator("cedula")
+    @classmethod
+    def validate_cedula_format(cls, cedula):
+        if not cedula:
+            return None
+        from care.emr.services.cedula_ve import (
+            normalize_ve_cedula,
+            validate_ve_cedula_realism,
+        )
+
+        canonical, _, digits = normalize_ve_cedula(cedula)
+        validate_ve_cedula_realism(digits)
+        return canonical
+
+    @field_validator("mpps_code")
+    @classmethod
+    def normalize_mpps_code(cls, mpps_code):
+        if not mpps_code:
+            return None
+        cleaned = " ".join(mpps_code.strip().upper().split())
+        if not re.fullmatch(r"^[A-Z0-9-]{3,30}$", cleaned):
+            raise ValueError("Código MPPS inválido (use entre 3 y 30 caracteres alfanuméricos o guiones)")
+        return cleaned
 
     def perform_extra_deserialization(self, is_update, obj):
         if self.geo_organization is not None:
             obj.geo_organization = get_object_or_404(
                 Organization, external_id=self.geo_organization, org_type="govt"
             )
+        if self.user_type is not None:
+            obj.user_type = self.user_type.value
 
 
 class UserRoleOrgCreateSpec(BaseModel):
@@ -98,9 +140,60 @@ class UserCreateSpec(UserUpdateSpec):
             raise ValueError("Password is too weak") from e
         return password
 
+    def _validate_doctor_credentials(self):
+        if self.user_type != UserTypeChoices.doctor:
+            return
+        if not self.cedula:
+            raise ValueError("La cédula de identidad es obligatoria para médicos")
+        if not self.mpps_code:
+            raise ValueError("El registro MPPS es obligatorio para médicos")
+        if not (self.doctor_medical_council_registration or "").strip():
+            raise ValueError("El N° de Colegio de Médicos es obligatorio para médicos")
+
+    @model_validator(mode="after")
+    def validate_venezuela_identity_and_credentials(self):
+        if self.is_service_account:
+            self.cedula = None
+            self.mpps_code = None
+            return self
+
+        if settings.USER_CEDULA_REQUIRED and not self.cedula:
+            raise ValueError("La cédula de identidad es obligatoria para crear usuarios")
+
+        if self.cedula:
+            if User.objects.get_entire_queryset().filter(cedula__iexact=self.cedula).exists():
+                raise ValueError("Ya existe un usuario registrado con esta cédula")
+
+            if settings.CEDULA_API_ENABLED:
+                from care.emr.services.cedula_ve import UserCedulaLookupService
+
+                lookup = UserCedulaLookupService().lookup(self.cedula)
+                if lookup["lookup_status"] == "not_found" or (
+                    lookup["lookup_status"] == "external_unavailable"
+                    and settings.USER_CEDULA_REQUIRE_PADRON_ONLINE
+                ):
+                    raise ValueError(lookup["message"])
+                if lookup["lookup_status"] == "found_external" and lookup.get("prefill"):
+                    self._padron_verified = True
+                    self.first_name = lookup["prefill"]["first_name"] or self.first_name
+                    self.last_name = lookup["prefill"]["last_name"] or self.last_name
+
+        if self.mpps_code and User.objects.filter(mpps_code__iexact=self.mpps_code).exists():
+            raise ValueError("Ya existe un usuario registrado con este código MPPS")
+
+        self._validate_doctor_credentials()
+        return self
+
     def perform_extra_deserialization(self, is_update, obj):
         super().perform_extra_deserialization(is_update, obj)
         obj._role_orgs = self.role_orgs  # noqa SLF001
+        if getattr(self, "_padron_verified", False):
+            obj.cedula_verified = True
+            obj.cedula_verification_source = "padron_api"
+        elif self.is_service_account:
+            obj.cedula_verification_source = "exempt"
+        elif self.cedula:
+            obj.cedula_verification_source = "manual_admin"
         obj.set_password(self.password)
 
 
@@ -114,13 +207,21 @@ class UserSpec(UserBaseSpec):
     phone_number: str = Field(max_length=14)
     deleted: bool = False
     role_orgs: dict
+    user_type: str | None = None
+    cedula_masked: str | None = None
+    mpps_code: str | None = None
+    doctor_medical_council_registration: str | None = None
+    qualification: str | None = None
 
     @classmethod
     def perform_extra_serialization(cls, mapping, obj: User):
+        from care.emr.services.cedula_ve import mask_cedula
+
         mapping["id"] = str(obj.external_id)
         mapping["profile_picture_url"] = obj.read_profile_picture_url()
         mapping["mfa_enabled"] = obj.is_mfa_enabled()
         mapping["role_orgs"] = obj.get_cached_role_orgs()
+        mapping["cedula_masked"] = mask_cedula(obj.cedula)
 
 
 class UserRetrieveSpec(UserSpec):
@@ -129,6 +230,8 @@ class UserRetrieveSpec(UserSpec):
     email: str
     flags: list[str] = []
     is_service_account: bool
+    cedula: str | None = None
+    cedula_verified: bool = False
 
     @classmethod
     def perform_extra_serialization(cls, mapping, obj: User):

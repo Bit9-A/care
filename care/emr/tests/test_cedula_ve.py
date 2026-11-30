@@ -9,9 +9,12 @@ from care.emr.resources.patient_identifier.spec import PatientIdentifierStatus
 from care.emr.services.cedula_ve import (
     CedulaLookupService,
     CedulaProviderResult,
+    UserCedulaLookupService,
     normalize_ve_cedula,
+    validate_ve_cedula_realism,
 )
 from care.security.permissions.patient import PatientPermissions
+from care.security.permissions.user import UserPermissions
 from care.utils.tests.base import CareAPITestBase
 
 
@@ -172,3 +175,60 @@ class TestCedulaLookupAPI(CareAPITestBase):
         self.assertEqual(body["lookup_status"], "found_external")
         self.assertNotIn("test-token", str(body))
         self.assertNotIn("test-app", str(body))
+
+    def test_realism_rejects_fake_sequences(self):
+        for fake in ["11111111", "12345678", "87654321"]:
+            with self.assertRaises(ValueError):
+                validate_ve_cedula_realism(fake)
+
+    def test_user_and_patient_share_padron_cache(self):
+        fake = _FakeProvider(
+            CedulaProviderResult(
+                status="found",
+                nacionalidad="V",
+                cedula="31060856",
+                primer_nombre="LUIS",
+                segundo_nombre="ANGEL",
+                primer_apellido="LANDKOER",
+                segundo_apellido="DEVIA",
+                rif="V310608560",
+                fecha_nac="0000-00-00",
+            )
+        )
+        u_res = UserCedulaLookupService(provider=fake).lookup("31060856", "V")
+        self.assertEqual(u_res["lookup_status"], "found_external")
+        self.assertEqual(u_res["prefill"]["first_name"], "Luis Angel")
+        self.assertEqual(u_res["prefill"]["last_name"], "Landkoer Devia")
+        self.assertEqual(fake.calls, 1)
+
+        p_res = CedulaLookupService(provider=fake).lookup(self.user, "31060856", "V")
+        self.assertTrue(p_res["cached"])
+        self.assertEqual(fake.calls, 1)
+
+    @patch("care.emr.services.cedula_ve.ApiCedulaComVeAdapter.lookup")
+    def test_user_cedula_lookup_endpoint(self, mock_lookup):
+        mock_lookup.return_value = CedulaProviderResult(
+            status="found",
+            nacionalidad="V",
+            cedula="31060856",
+            primer_nombre="LUIS",
+            segundo_nombre="ANGEL",
+            primer_apellido="LANDKOER",
+            segundo_apellido="DEVIA",
+        )
+        admin_user = self.create_user(username="usercreator")
+        role = self.create_role_with_permissions(
+            permissions=[UserPermissions.can_create_user.name]
+        )
+        self.attach_role_organization_user(self.org, admin_user, role)
+        self.client.force_authenticate(user=admin_user)
+        resp = self.client.post(
+            "/api/v1/users/cedula_lookup/",
+            {"nacionalidad": "V", "cedula": "31060856"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        body = resp.json()
+        self.assertEqual(body["lookup_status"], "found_external")
+        self.assertEqual(body["prefill"]["first_name"], "Luis Angel")
+        self.assertEqual(body["prefill"]["last_name"], "Landkoer Devia")

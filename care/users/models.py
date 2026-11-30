@@ -164,6 +164,32 @@ class User(AbstractUser):
     prefix = models.CharField(max_length=10, blank=True, null=True)
     suffix = models.CharField(max_length=50, blank=True, null=True)
 
+    cedula = models.CharField(
+        max_length=16,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Cédula venezolana normalizada (V-XXXXXXXX o E-XXXXXXXX)",
+    )
+    cedula_verified = models.BooleanField(default=False)
+    cedula_verification_source = models.CharField(
+        max_length=32,
+        null=True,
+        blank=True,
+        choices=[
+            ("padron_api", "Padrón Nacional"),
+            ("manual_admin", "Verificación Manual Admin"),
+            ("exempt", "Cuenta Exenta"),
+        ],
+    )
+    mpps_code = models.CharField(
+        max_length=50,
+        null=True,
+        blank=True,
+        db_index=True,
+        help_text="Código de registro sanitario MPPS",
+    )
+
     is_service_account = models.BooleanField(default=False)
 
     verified = models.BooleanField(default=False)
@@ -228,6 +254,34 @@ class User(AbstractUser):
 
     def get_all_flags(self):
         return UserFlag.get_all_flags(self.id)
+
+    @property
+    def is_identity_exempt(self):
+        return bool(self.is_superuser or self.is_service_account)
+
+    @property
+    def has_valid_medical_credentials(self):
+        return bool(
+            self.cedula
+            and self.mpps_code
+            and self.doctor_medical_council_registration
+        )
+
+    class Meta(AbstractUser.Meta):
+        constraints = [
+            models.UniqueConstraint(
+                fields=["cedula"],
+                condition=models.Q(deleted=False, cedula__isnull=False)
+                & ~models.Q(cedula=""),
+                name="unique_active_user_cedula",
+            ),
+            models.UniqueConstraint(
+                fields=["mpps_code"],
+                condition=models.Q(deleted=False, mpps_code__isnull=False)
+                & ~models.Q(mpps_code=""),
+                name="unique_active_user_mpps_code",
+            ),
+        ]
 
 
 class PlugConfig(models.Model):

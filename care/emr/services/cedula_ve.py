@@ -25,6 +25,19 @@ _CB_THRESHOLD = 5
 _CB_WINDOW_SECONDS = 60
 _NOT_FOUND_TTL_SECONDS = 600
 _MIN_MASK_LENGTH = 6
+_TRIVIAL_SEQUENCES = {
+    "12345",
+    "123456",
+    "1234567",
+    "12345678",
+    "123456789",
+    "98765",
+    "987654",
+    "9876543",
+    "98765432",
+    "987654321",
+    "87654321",
+}
 
 
 def normalize_ve_cedula(
@@ -64,7 +77,15 @@ def normalize_ve_cedula(
     return f"{nat}-{digits}", nat, digits
 
 
-def _mask_cedula(canonical: str) -> str:
+def validate_ve_cedula_realism(digits: str) -> None:
+    """Rejects obvious fake sequences and repeated-digit cédulas for staff accounts."""
+    if len(set(digits)) == 1 or digits in _TRIVIAL_SEQUENCES:
+        raise ValueError("Número de cédula inválido o no realista")
+
+
+def mask_cedula(canonical: str | None) -> str | None:
+    if not canonical:
+        return None
     if len(canonical) <= _MIN_MASK_LENGTH:
         return canonical[:2] + "***"
     return f"{canonical[:4]}***{canonical[-3:]}"
@@ -122,6 +143,18 @@ class CedulaProviderResult:
     warning: str | None = None
 
 
+@dataclass
+class PadronLookupResult:
+    status: str  # "found" | "not_found" | "unavailable"
+    source: str  # "cache" | "external_api" | "none"
+    cached: bool
+    canonical: str
+    nacionalidad: str
+    digits: str
+    data: dict | None = None
+    warning: str | None = None
+
+
 class CedulaProviderPort(Protocol):
     def lookup(self, nacionalidad: str, digits: str) -> CedulaProviderResult: ...
 
@@ -137,8 +170,12 @@ class ApiCedulaComVeAdapter:
         timeout_seconds: float | None = None,
     ):
         self.base_url = (base_url or settings.CEDULA_API_BASE_URL).strip()
-        self.app_id = (app_id if app_id is not None else settings.CEDULA_API_APP_ID).strip()
-        self.token = (token if token is not None else settings.CEDULA_API_TOKEN).strip()
+        self.app_id = (
+            app_id if app_id is not None else settings.CEDULA_API_APP_ID
+        ).strip()
+        self.token = (
+            token if token is not None else settings.CEDULA_API_TOKEN
+        ).strip()
         total_timeout = min(
             float(
                 timeout_seconds
@@ -150,7 +187,7 @@ class ApiCedulaComVeAdapter:
         self.timeout = (1.0, max(0.5, total_timeout - 1.0))
 
     def lookup(self, nacionalidad: str, digits: str) -> CedulaProviderResult:
-        masked = _mask_cedula(f"{nacionalidad}-{digits}")
+        masked = mask_cedula(f"{nacionalidad}-{digits}")
         result: CedulaProviderResult | None = None
         response = None
         try:
@@ -169,7 +206,9 @@ class ApiCedulaComVeAdapter:
             )
         except requests.Timeout:
             logger.warning("Cedula API timeout for %s", masked)
-            result = CedulaProviderResult(status="unavailable", warning="external_timeout")
+            result = CedulaProviderResult(
+                status="unavailable", warning="external_timeout"
+            )
         except requests.RequestException as exc:
             logger.warning(
                 "Cedula API network error (%s) for %s",
@@ -179,7 +218,7 @@ class ApiCedulaComVeAdapter:
             result = CedulaProviderResult(status="unavailable", warning="external_error")
 
         if result is None and response is not None:
-            result = self._parse_response(response, nacionalidad, digits, masked)
+            result = self._parse_response(response, nacionalidad, digits, masked or "")
         return result or CedulaProviderResult(
             status="unavailable", warning="external_error"
         )
@@ -223,11 +262,159 @@ class ApiCedulaComVeAdapter:
         )
 
 
-class CedulaLookupService:
-    """Local-first Venezuelan cédula lookup with cache, circuit breaker, and safe fallback."""
+class CedulaIdentityLookupService:
+    """Shared domain-agnostic padrón lookup with Redis cache and circuit breaker."""
 
     def __init__(self, provider: CedulaProviderPort | None = None):
         self.provider = provider or ApiCedulaComVeAdapter()
+
+    def lookup_padron(
+        self, raw_cedula: str, nacionalidad: str | None = None
+    ) -> PadronLookupResult:
+        canonical, nat, digits = normalize_ve_cedula(raw_cedula, nacionalidad)
+        cache_key = f"{_CACHE_PREFIX}:{nat}:{digits}"
+
+        cached = self._read_padron_cache(cache_key, canonical, nat, digits)
+        if cached is not None:
+            return cached
+
+        return self._fetch_padron_remote(cache_key, canonical, nat, digits)
+
+    @staticmethod
+    def _read_padron_cache(
+        cache_key: str, canonical: str, nat: str, digits: str
+    ) -> PadronLookupResult | None:
+        cached_entry = cache.get(cache_key)
+        if not isinstance(cached_entry, dict):
+            return None
+        status = cached_entry.get("status")
+        if status in ("not_found", "found"):
+            return PadronLookupResult(
+                status=status,
+                source="cache",
+                cached=True,
+                canonical=canonical,
+                nacionalidad=nat,
+                digits=digits,
+                data=cached_entry.get("data") if status == "found" else None,
+            )
+        return None
+
+    def _fetch_padron_remote(
+        self, cache_key: str, canonical: str, nat: str, digits: str
+    ) -> PadronLookupResult:
+
+        if not settings.CEDULA_API_ENABLED or (
+            not settings.CEDULA_API_APP_ID
+            and isinstance(self.provider, ApiCedulaComVeAdapter)
+        ):
+            return PadronLookupResult(
+                status="unavailable",
+                source="none",
+                cached=False,
+                canonical=canonical,
+                nacionalidad=nat,
+                digits=digits,
+                warning="external_disabled",
+            )
+
+        if cache.get(_CB_OPEN_KEY):
+            return PadronLookupResult(
+                status="unavailable",
+                source="none",
+                cached=False,
+                canonical=canonical,
+                nacionalidad=nat,
+                digits=digits,
+                warning="external_circuit_open",
+            )
+
+        result = self.provider.lookup(nat, digits)
+        if result.status == "unavailable":
+            failures = (cache.get(_CB_KEY) or 0) + 1
+            cache.set(_CB_KEY, failures, timeout=_CB_WINDOW_SECONDS)
+            if failures >= _CB_THRESHOLD:
+                cache.set(_CB_OPEN_KEY, 1, timeout=_CB_WINDOW_SECONDS)
+            return PadronLookupResult(
+                status="unavailable",
+                source="external_api",
+                cached=False,
+                canonical=canonical,
+                nacionalidad=nat,
+                digits=digits,
+                warning=result.warning or "external_error",
+            )
+
+        cache.delete(_CB_KEY)
+        cache.delete(_CB_OPEN_KEY)
+
+        if result.status == "not_found":
+            cache.set(
+                cache_key, {"status": "not_found"}, timeout=_NOT_FOUND_TTL_SECONDS
+            )
+            return PadronLookupResult(
+                status="not_found",
+                source="external_api",
+                cached=False,
+                canonical=canonical,
+                nacionalidad=nat,
+                digits=digits,
+            )
+
+        data_dict = {
+            "primer_nombre": result.primer_nombre,
+            "segundo_nombre": result.segundo_nombre,
+            "primer_apellido": result.primer_apellido,
+            "segundo_apellido": result.segundo_apellido,
+            "rif": result.rif,
+            "fecha_nac": result.fecha_nac,
+        }
+        cache.set(
+            cache_key,
+            {"status": "found", "data": data_dict},
+            timeout=settings.CEDULA_API_CACHE_TTL_SECONDS,
+        )
+        return PadronLookupResult(
+            status="found",
+            source="external_api",
+            cached=False,
+            canonical=canonical,
+            nacionalidad=nat,
+            digits=digits,
+            data=data_dict,
+        )
+
+    @staticmethod
+    def build_user_prefill(
+        nat: str, digits: str, data: dict
+    ) -> tuple[dict, list[str]]:
+        p_nom = _clean_name_part(data.get("primer_nombre"))
+        s_nom = _clean_name_part(data.get("segundo_nombre"))
+        p_ape = _clean_name_part(data.get("primer_apellido"))
+        s_ape = _clean_name_part(data.get("segundo_apellido"))
+
+        first_name = " ".join(p for p in (p_nom, s_nom) if p).title()[:150]
+        last_name = " ".join(p for p in (p_ape, s_ape) if p).title()[:150]
+        dob_iso, dob_missing = _parse_dob(data.get("fecha_nac"))
+        warnings = ["dob_unavailable"] if dob_missing else []
+
+        return {
+            "first_name": first_name,
+            "last_name": last_name,
+            "primer_nombre": p_nom,
+            "segundo_nombre": s_nom,
+            "primer_apellido": p_ape,
+            "segundo_apellido": s_ape,
+            "date_of_birth": dob_iso,
+            "rif": data.get("rif") or f"{nat}{digits}0",
+        }, warnings
+
+
+class CedulaLookupService:
+    """Local-first Venezuelan cédula lookup for Patients."""
+
+    def __init__(self, provider: CedulaProviderPort | None = None):
+        self.identity_service = CedulaIdentityLookupService(provider=provider)
 
     def _get_cedula_config(self) -> PatientIdentifierConfig | None:
         return (
@@ -256,9 +443,7 @@ class CedulaLookupService:
             .first()
         )
 
-    def _build_prefill(
-        self, canonical: str, nat: str, digits: str, data: dict
-    ) -> tuple[dict, list[str]]:
+    def _build_prefill(self, nat: str, digits: str, data: dict) -> tuple[dict, list[str]]:
         p_nom = _clean_name_part(data.get("primer_nombre"))
         s_nom = _clean_name_part(data.get("segundo_nombre"))
         p_ape = _clean_name_part(data.get("primer_apellido"))
@@ -319,6 +504,7 @@ class CedulaLookupService:
                     "name": patient.name,
                     "gender": patient.gender,
                     "year_of_birth": patient.year_of_birth,
+                    "is_deceased": bool(patient.deceased_datetime),
                     "phone_number_masked": _mask_phone(patient.phone_number),
                     "can_open_directly": can_open,
                 },
@@ -328,6 +514,7 @@ class CedulaLookupService:
                 "message": "El paciente ya se encuentra registrado en el sistema.",
             }
 
+        padron = self.identity_service.lookup_padron(canonical, nat)
         missing_fields = [
             "date_of_birth",
             "gender",
@@ -349,136 +536,148 @@ class CedulaLookupService:
             "missing_required_fields": missing_fields,
         }
 
-        cache_key = f"{_CACHE_PREFIX}:{nat}:{digits}"
-        cached_response = self._resolve_from_cache(
-            cache_key, canonical, nat, digits, base_response
-        )
-        if cached_response is not None:
-            return cached_response
-
-        return self._resolve_from_provider(
-            cache_key, canonical, nat, digits, base_response
-        )
-
-    def _resolve_from_cache(
-        self, cache_key: str, canonical: str, nat: str, digits: str, base_response: dict
-    ) -> dict | None:
-        cached_entry = cache.get(cache_key)
-        if not isinstance(cached_entry, dict):
-            return None
-        if cached_entry.get("status") == "not_found":
-            return {
-                **base_response,
-                "lookup_status": "not_found",
-                "source": "cache",
-                "cached": True,
-                "fallback_required": True,
-                "prefill": None,
-                "warnings": [],
-                "message": "Cédula no encontrada en el padrón. Puede registrarla manualmente.",
-            }
-        if cached_entry.get("status") == "found":
-            prefill, warnings = self._build_prefill(
-                canonical, nat, digits, cached_entry["data"]
-            )
+        if padron.status == "found" and padron.data:
+            prefill, warnings = self._build_prefill(nat, digits, padron.data)
             return {
                 **base_response,
                 "lookup_status": "found_external",
-                "source": "cache",
-                "cached": True,
+                "source": padron.source,
+                "cached": padron.cached,
                 "fallback_required": False,
                 "prefill": prefill,
                 "warnings": warnings,
                 "message": "Datos encontrados. Complete los campos faltantes.",
             }
-        return None
 
-    def _resolve_from_provider(
-        self, cache_key: str, canonical: str, nat: str, digits: str, base_response: dict
-    ) -> dict:
-
-        if not settings.CEDULA_API_ENABLED or (
-            not settings.CEDULA_API_APP_ID and isinstance(self.provider, ApiCedulaComVeAdapter)
-        ):
-            return {
-                **base_response,
-                "lookup_status": "external_unavailable",
-                "source": "none",
-                "cached": False,
-                "fallback_required": True,
-                "prefill": None,
-                "warnings": ["external_disabled"],
-                "message": "Consulta externa deshabilitada. Puede registrar manualmente.",
-            }
-
-        if cache.get(_CB_OPEN_KEY):
-            return {
-                **base_response,
-                "lookup_status": "external_unavailable",
-                "source": "none",
-                "cached": False,
-                "fallback_required": True,
-                "prefill": None,
-                "warnings": ["external_circuit_open"],
-                "message": "Servicio externo temporalmente no disponible. Registro manual habilitado.",
-            }
-
-        result = self.provider.lookup(nat, digits)
-
-        if result.status == "unavailable":
-            failures = (cache.get(_CB_KEY) or 0) + 1
-            cache.set(_CB_KEY, failures, timeout=_CB_WINDOW_SECONDS)
-            if failures >= _CB_THRESHOLD:
-                cache.set(_CB_OPEN_KEY, 1, timeout=_CB_WINDOW_SECONDS)
-            return {
-                **base_response,
-                "lookup_status": "external_unavailable",
-                "source": "external_api",
-                "cached": False,
-                "fallback_required": True,
-                "prefill": None,
-                "warnings": [result.warning or "external_error"],
-                "message": "No se pudo consultar el padrón externo. Puede registrar manualmente.",
-            }
-
-        # Reset circuit breaker on healthy response
-        cache.delete(_CB_KEY)
-        cache.delete(_CB_OPEN_KEY)
-
-        if result.status == "not_found":
-            cache.set(cache_key, {"status": "not_found"}, timeout=_NOT_FOUND_TTL_SECONDS)
+        if padron.status == "not_found":
             return {
                 **base_response,
                 "lookup_status": "not_found",
-                "source": "external_api",
-                "cached": False,
+                "source": padron.source,
+                "cached": padron.cached,
                 "fallback_required": True,
                 "prefill": None,
                 "warnings": [],
                 "message": "Cédula no encontrada en el padrón. Puede registrarla manualmente.",
             }
 
-        data_dict = {
-            "primer_nombre": result.primer_nombre,
-            "segundo_nombre": result.segundo_nombre,
-            "primer_apellido": result.primer_apellido,
-            "segundo_apellido": result.segundo_apellido,
-            "rif": result.rif,
-            "fecha_nac": result.fecha_nac,
-        }
-        cache.set(
-            cache_key,
-            {"status": "found", "data": data_dict},
-            timeout=settings.CEDULA_API_CACHE_TTL_SECONDS,
-        )
-        prefill, warnings = self._build_prefill(canonical, nat, digits, data_dict)
         return {
             **base_response,
-            "lookup_status": "found_external",
-            "source": "external_api",
-            "cached": False,
-            "fallback_required": False,
-            "prefill": prefill,
-            "warnings": warnings,
-            "message": "Datos encontrados. Complete los campos faltantes.",
+            "lookup_status": "external_unavailable",
+            "source": padron.source,
+            "cached": padron.cached,
+            "fallback_required": True,
+            "prefill": None,
+            "warnings": [padron.warning or "external_error"],
+            "message": "No se pudo consultar el padrón externo. Puede registrar manualmente.",
+        }
+
+
+class UserCedulaLookupService:
+    """Local-first Venezuelan cédula lookup for Doctors and Staff (User)."""
+
+    def __init__(self, provider: CedulaProviderPort | None = None):
+        self.identity_service = CedulaIdentityLookupService(provider=provider)
+
+    def lookup(self, raw_cedula: str, nacionalidad: str | None = None) -> dict:
+        from care.users.models import User
+
+        canonical, nat, digits = normalize_ve_cedula(raw_cedula, nacionalidad)
+        validate_ve_cedula_realism(digits)
+
+        existing_user = (
+            User.objects.get_entire_queryset()
+            .filter(cedula__iexact=canonical)
+            .first()
+        )
+        if existing_user:
+            if existing_user.deleted:
+                return {
+                    "lookup_status": "found_deleted_local",
+                    "source": "local_db",
+                    "cached": False,
+                    "exists_locally": True,
+                    "can_create": False,
+                    "normalized_cedula": canonical,
+                    "nacionalidad": nat,
+                    "cedula_number": digits,
+                    "existing_user": None,
+                    "prefill": None,
+                    "warnings": [],
+                    "message": "Ya existe una cuenta histórica dada de baja con esta cédula; contacte a un superadministrador para reactivarla.",
+                }
+            return {
+                "lookup_status": "found_local",
+                "source": "local_db",
+                "cached": False,
+                "exists_locally": True,
+                "can_create": False,
+                "normalized_cedula": canonical,
+                "nacionalidad": nat,
+                "cedula_number": digits,
+                "existing_user": {
+                    "id": str(existing_user.external_id),
+                    "username": existing_user.username,
+                    "first_name": existing_user.first_name,
+                    "last_name": existing_user.last_name,
+                    "user_type": existing_user.user_type,
+                    "mpps_code": existing_user.mpps_code,
+                    "doctor_medical_council_registration": existing_user.doctor_medical_council_registration,
+                    "is_active": existing_user.is_active,
+                },
+                "prefill": None,
+                "warnings": [],
+                "message": "Ya existe un usuario registrado con esta cédula.",
+            }
+
+        padron = self.identity_service.lookup_padron(canonical, nat)
+        base_response = {
+            "exists_locally": False,
+            "normalized_cedula": canonical,
+            "nacionalidad": nat,
+            "cedula_number": digits,
+            "existing_user": None,
+        }
+
+        if padron.status == "found" and padron.data:
+            prefill, warnings = self.identity_service.build_user_prefill(
+                nat, digits, padron.data
+            )
+            return {
+                **base_response,
+                "lookup_status": "found_external",
+                "source": padron.source,
+                "cached": padron.cached,
+                "can_create": True,
+                "prefill": prefill,
+                "warnings": warnings,
+                "message": "Identidad verificada en el padrón nacional.",
+            }
+
+        if padron.status == "not_found":
+            return {
+                **base_response,
+                "lookup_status": "not_found",
+                "source": padron.source,
+                "cached": padron.cached,
+                "can_create": False,
+                "prefill": None,
+                "warnings": [],
+                "message": "Cédula no registrada en el padrón nacional. No se permite registrar personal con cédula inexistente.",
+            }
+
+        allow_offline = not settings.USER_CEDULA_REQUIRE_PADRON_ONLINE
+        return {
+            **base_response,
+            "lookup_status": "external_unavailable",
+            "source": padron.source,
+            "cached": padron.cached,
+            "can_create": allow_offline,
+            "prefill": None,
+            "warnings": [padron.warning or "external_error"],
+            "message": (
+                "Servicio externo no disponible; registro manual habilitado."
+                if allow_offline
+                else "No se pudo verificar la cédula en el padrón nacional en este momento; intente nuevamente."
+            ),
         }
