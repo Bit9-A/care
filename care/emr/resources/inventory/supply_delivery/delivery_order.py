@@ -41,12 +41,18 @@ SUPPLY_DELIVERY_ORDER_COMPLETED_STATUSES = [
 ]
 
 
+class SupplyDeliveryOrderTypeOptions(str, Enum):
+    transfer = "transfer"
+    adjustment = "adjustment"
+
+
 class BaseSupplyDeliveryOrderSpec(ExtensionValidator, EMRResource):
     __model__ = DeliveryOrder
     ___extension_resource_type__ = ExtensionResource.supply_delivery_order
     id: UUID4 | None = None
 
     status: SupplyDeliveryOrderStatusOptions
+    order_type: SupplyDeliveryOrderTypeOptions = SupplyDeliveryOrderTypeOptions.transfer
     name: str
     note: str | None = None
 

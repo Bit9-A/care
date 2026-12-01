@@ -19,6 +19,13 @@ class ProductKnowledge(SlugBaseModel):
     definitional = models.JSONField(default=dict, null=True, blank=True)
     base_unit = models.JSONField(default=dict, null=True, blank=True)
     min_stock = models.PositiveIntegerField(null=True, blank=True)
+    control_type = models.CharField(
+        max_length=64, null=True, blank=True, db_index=True
+    )
+
+    @property
+    def is_controlled(self) -> bool:
+        return bool(self.control_type)
     category = models.ForeignKey(
         "emr.ResourceCategory",
         on_delete=models.PROTECT,

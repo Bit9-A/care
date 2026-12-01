@@ -13,6 +13,7 @@ class InventoryItemStatusOptions(str, Enum):
     active = "active"
     inactive = "inactive"
     entered_in_error = "entered_in_error"
+    quarantined = "quarantined"
 
 
 class BaseInventoryItemSpec(EMRResource):
@@ -24,6 +25,8 @@ class BaseInventoryItemSpec(EMRResource):
     id: UUID4 | None = None
 
     status: InventoryItemStatusOptions
+    status_reason: str | None = None
+    status_note: str | None = None
 
 
 class InventoryItemWriteSpec(BaseInventoryItemSpec):

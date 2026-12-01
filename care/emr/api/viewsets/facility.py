@@ -1,13 +1,16 @@
+from decimal import Decimal
 from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django_filters import CharFilter, Filter, FilterSet, NumberFilter
 from django_filters import rest_framework as filters
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiParameter, extend_schema
+from pydantic import UUID4, BaseModel, Field
 from rest_framework import filters as drf_filters
 from rest_framework import serializers
 from rest_framework.decorators import action, parser_classes
@@ -18,6 +21,8 @@ from rest_framework.response import Response
 from care.emr.api.viewsets.base import EMRModelReadOnlyViewSet, EMRModelViewSet
 from care.emr.models import Organization, SchedulableResource
 from care.emr.models.facility_config import FacilityMonetoryConfig
+from care.emr.models.inventory_item import InventoryItem
+from care.emr.models.location import FacilityLocation
 from care.emr.models.organization import FacilityOrganizationUser, OrganizationUser
 from care.emr.resources.facility.spec import (
     FacilityCreateSpec,
@@ -28,7 +33,15 @@ from care.emr.resources.facility.spec import (
     FacilityReadSpec,
     FacilityRetrieveSpec,
 )
+from care.emr.resources.inventory.inventory_item.spec import InventoryItemRetrieveSpec
 from care.emr.resources.user.spec import PublicUserReadSpec, UserRetrieveSpec, UserSpec
+from care.emr.services.controlled_pharmacy import (
+    export_controlled_ledger_csv,
+    get_controlled_ledger_queryset,
+    get_controlled_stock_summary,
+    serialize_controlled_ledger_row,
+)
+from care.emr.services.inventory_write_off import write_off_inventory_item
 from care.facility.models import (
     Facility,
     FacilityFeature,
@@ -427,6 +440,95 @@ class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
         instance = self.get_object()
         return Response(
             self.get_retrieve_pydantic_model().serialize(instance).to_json()
+        )
+
+    @action(methods=["POST"], detail=True, url_path="inventory/write_off")
+    def inventory_write_off(self, request, *args, **kwargs):
+        class WriteOffSpec(BaseModel):
+            inventory_item: UUID4
+            quantity: Decimal = Field(..., ge=1)
+            condition: str
+            note: str | None = None
+
+        facility = self.get_object()
+        payload = WriteOffSpec(**request.data)
+        item = get_object_or_404(
+            InventoryItem.objects.select_related("location", "product"),
+            external_id=payload.inventory_item,
+            location__facility=facility,
+        )
+        if not AuthorizationController.call(
+            "can_write_facility_supply_delivery", request.user, item.location
+        ):
+            raise PermissionDenied(
+                "No tiene permiso para registrar bajas de inventario en esta ubicación."
+            )
+        order, delivery, updated_item = write_off_inventory_item(
+            user=request.user,
+            inventory_item=item,
+            quantity=payload.quantity,
+            condition=payload.condition,
+            note=payload.note,
+        )
+        return Response(
+            {
+                "delivery_order_id": str(order.external_id),
+                "supply_delivery_id": str(delivery.external_id),
+                "inventory_item": InventoryItemRetrieveSpec.serialize(
+                    updated_item
+                ).to_json(),
+            }
+        )
+
+    @action(methods=["GET"], detail=True, url_path="controlled_ledger")
+    def controlled_ledger(self, request, *args, **kwargs):
+        facility = self.get_object()
+        location_id = request.GET.get("location")
+        if location_id:
+            loc = get_object_or_404(
+                FacilityLocation, external_id=location_id, facility=facility
+            )
+            if not AuthorizationController.call(
+                "can_list_location_medication_dispense", request.user, loc
+            ):
+                raise PermissionDenied(
+                    "No tiene permiso para consultar el libro de psicotrópicos en esta ubicación."
+                )
+        elif not request.user.is_superuser:
+            allowed = any(
+                AuthorizationController.call(
+                    "can_list_location_medication_dispense", request.user, loc
+                )
+                for loc in FacilityLocation.objects.filter(facility=facility)
+            )
+            if not allowed:
+                raise PermissionDenied(
+                    "No tiene permiso para consultar el libro de psicotrópicos."
+                )
+
+        records = get_controlled_ledger_queryset(
+            facility=facility,
+            location_external_id=location_id,
+            product_knowledge_external_id=request.GET.get("product_knowledge"),
+            date_from=request.GET.get("date_from"),
+            date_to=request.GET.get("date_to"),
+        )
+        if request.GET.get("export") == "csv":
+            csv_content = export_controlled_ledger_csv(records)
+            response = HttpResponse(csv_content, content_type="text/csv; charset=utf-8")
+            response["Content-Disposition"] = (
+                'attachment; filename="libro_psicotropicos_mpps.csv"'
+            )
+            return response
+
+        return Response(
+            {
+                "entries": [serialize_controlled_ledger_row(r) for r in records],
+                "stock_summary": get_controlled_stock_summary(
+                    facility=facility,
+                    location_external_id=location_id,
+                ),
+            }
         )
 
 

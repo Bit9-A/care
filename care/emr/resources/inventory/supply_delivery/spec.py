@@ -37,6 +37,10 @@ class SupplyDeliveryTypeOptions(str, Enum):
 class SupplyDeliveryConditionOptions(str, Enum):
     normal = "normal"
     damaged = "damaged"
+    expired = "expired"
+    broken = "broken"
+    lost = "lost"
+    recalled = "recalled"
 
 
 class BaseSupplyDeliverySpec(EMRResource):

@@ -1,8 +1,11 @@
 from django.db.models import Q, Value
 from django.db.models.functions import Coalesce
 from django_filters import rest_framework as filters
+from pydantic import BaseModel, Field
+from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.filters import OrderingFilter
+from rest_framework.response import Response
 
 from care.emr.api.viewsets.base import EMRBaseViewSet, EMRListMixin, EMRRetrieveMixin
 from care.emr.models.inventory_item import InventoryItem
@@ -10,6 +13,7 @@ from care.emr.models.location import FacilityLocation
 from care.emr.resources.inventory.inventory_item.spec import (
     InventoryItemReadSpec,
     InventoryItemRetrieveSpec,
+    InventoryItemStatusOptions,
     InventoryItemWriteSpec,
 )
 from care.security.authorization.base import AuthorizationController
@@ -63,6 +67,14 @@ class InventoryItemViewSet(EMRRetrieveMixin, EMRListMixin, EMRBaseViewSet):
         ):
             raise PermissionDenied("You do not have permission to read inventory items")
 
+    def authorize_location_write(self, location):
+        if not AuthorizationController.call(
+            "can_write_facility_supply_delivery", self.request.user, location
+        ):
+            raise PermissionDenied(
+                "You do not have permission to update inventory items"
+            )
+
     def authorize_retrieve(self, model_instance):
         location = self.get_location_obj()
         item_location = model_instance.location
@@ -88,3 +100,59 @@ class InventoryItemViewSet(EMRRetrieveMixin, EMRListMixin, EMRBaseViewSet):
             else:
                 queryset = queryset.filter(location=location)
         return queryset
+
+    @action(detail=True, methods=["POST"])
+    def quarantine(self, request, *args, **kwargs):
+        class QuarantineSpec(BaseModel):
+            reason: str = Field(..., min_length=1, max_length=64)
+            note: str | None = None
+
+        location = self.get_location_obj()
+        self.authorize_location_write(location)
+        instance = self.get_object()
+        if instance.location_id != location.id:
+            raise ValidationError(
+                "Inventory item does not belong to the specified location"
+            )
+        payload = QuarantineSpec(**request.data)
+        instance.status = InventoryItemStatusOptions.quarantined.value
+        instance.status_reason = payload.reason
+        instance.status_note = payload.note
+        instance.updated_by = request.user
+        instance.save(
+            update_fields=[
+                "status",
+                "status_reason",
+                "status_note",
+                "updated_by",
+                "modified_date",
+            ]
+        )
+        return Response(InventoryItemRetrieveSpec.serialize(instance).to_json())
+
+    @action(detail=True, methods=["POST"])
+    def release_quarantine(self, request, *args, **kwargs):
+        location = self.get_location_obj()
+        self.authorize_location_write(location)
+        instance = self.get_object()
+        if instance.location_id != location.id:
+            raise ValidationError(
+                "Inventory item does not belong to the specified location"
+            )
+        if instance.status != InventoryItemStatusOptions.quarantined.value:
+            raise ValidationError("El lote no está en cuarentena.")
+        instance.status = InventoryItemStatusOptions.active.value
+        instance.status_reason = None
+        if request.data.get("note") is not None:
+            instance.status_note = request.data.get("note")
+        instance.updated_by = request.user
+        instance.save(
+            update_fields=[
+                "status",
+                "status_reason",
+                "status_note",
+                "updated_by",
+                "modified_date",
+            ]
+        )
+        return Response(InventoryItemRetrieveSpec.serialize(instance).to_json())

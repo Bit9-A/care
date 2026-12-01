@@ -53,6 +53,7 @@ class ProductKnowledgeFilters(filters.FilterSet):
     name = TrigramFilter()
     alternate_names = TrigramFilter(field_name="names_cache")
     product_type = filters.CharFilter(lookup_expr="iexact")
+    control_type = filters.CharFilter(lookup_expr="iexact")
     facility_is_null = NullFilter(field_name="facility")
     alternate_identifier = filters.CharFilter(lookup_expr="iexact")
     category = DummyCharFilter()

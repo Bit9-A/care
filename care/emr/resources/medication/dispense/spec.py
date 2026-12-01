@@ -131,6 +131,11 @@ class MedicationDispenseWriteSpec(BaseMedicationDispenseSpec):
     fully_dispensed: bool | None = None
     order: UUID4 | None = None
     create_dispense_order: CreateDispenseOrder | None = None
+    idempotency_key: str | None = None
+    retained_prescription_number: str | None = None
+    recipient_name: str | None = None
+    recipient_cedula: str | None = None
+    prescriber: UUID4 | None = None
 
     @model_validator(mode="after")
     def validate_prescription(self):
@@ -163,6 +168,12 @@ class MedicationDispenseWriteSpec(BaseMedicationDispenseSpec):
             ).only("id")
         )
         obj._fully_dispensed = self.fully_dispensed  # noqa # SLF001
+        obj._controlled_payload = {  # noqa: SLF001
+            "retained_prescription_number": self.retained_prescription_number,
+            "recipient_name": self.recipient_name,
+            "recipient_cedula": self.recipient_cedula,
+            "prescriber_external_id": str(self.prescriber) if self.prescriber else None,
+        }
         if self.order:
             obj.order = get_object_or_404(
                 DispenseOrder.objects.only("id").filter(external_id=self.order)

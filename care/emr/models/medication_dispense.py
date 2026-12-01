@@ -35,6 +35,63 @@ class MedicationDispense(EMRBaseModel):
         null=True,
         blank=True,
     )
+    idempotency_key = models.CharField(max_length=128, null=True, blank=True)
+    idempotency_request_hash = models.CharField(max_length=64, null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            UniqueConstraint(
+                fields=["location", "idempotency_key"],
+                condition=models.Q(deleted=False, idempotency_key__isnull=False)
+                & ~models.Q(idempotency_key=""),
+                name="unique_medication_dispense_idempotency_key",
+            )
+        ]
+
+
+class ControlledDispenseRecord(EMRBaseModel):
+    medication_dispense = models.OneToOneField(
+        "emr.MedicationDispense",
+        on_delete=models.CASCADE,
+        related_name="controlled_record",
+    )
+    facility = models.ForeignKey(
+        "facility.Facility",
+        on_delete=models.PROTECT,
+    )
+    control_type = models.CharField(max_length=64)
+    retained_prescription_number = models.CharField(max_length=64, db_index=True)
+    prescriber = models.ForeignKey(
+        "users.User",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+    )
+    prescriber_name = models.CharField(max_length=255)
+    prescriber_cedula = models.CharField(max_length=16)
+    prescriber_mpps_code = models.CharField(max_length=50)
+    prescriber_medical_council = models.CharField(max_length=255)
+    patient_cedula = models.CharField(max_length=16, null=True, blank=True)
+    recipient_name = models.CharField(max_length=255)
+    recipient_cedula = models.CharField(max_length=16)
+    recipient_relationship = models.CharField(max_length=32, default="patient")
+
+
+class IdempotencyRecord(models.Model):
+    scope = models.CharField(max_length=128)
+    key = models.CharField(max_length=128)
+    request_hash = models.CharField(max_length=64)
+    response_status = models.IntegerField()
+    response_body = models.JSONField(default=dict)
+    created_date = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            UniqueConstraint(
+                fields=["scope", "key"],
+                name="unique_idempotency_scope_key",
+            )
+        ]
 
 
 class DispenseOrder(EMRBaseModel):

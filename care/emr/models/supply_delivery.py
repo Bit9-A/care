@@ -63,3 +63,4 @@ class DeliveryOrder(EMRBaseModel):
     patient_invoice = models.ForeignKey(
         "emr.Invoice", on_delete=models.PROTECT, null=True, blank=True, default=None
     )
+    order_type = models.CharField(max_length=32, default="transfer", db_index=True)

@@ -98,7 +98,16 @@ def construct_wsgi_from_data(request, data):
     url = data.url
     body = data.body
     method = data.method
-    headers = {}  # data.get("headers", {})
+    headers = dict(getattr(data, "headers", {}) or {})
+    parent_idem_key = request.headers.get("Idempotency-Key") or request.META.get(
+        "HTTP_IDEMPOTENCY_KEY"
+    )
+    if (
+        parent_idem_key
+        and method.upper() == "POST"
+        and not any(k.lower() == "idempotency-key" for k in headers)
+    ):
+        headers["Idempotency-Key"] = f"{parent_idem_key}:{data.reference_id}"
     return get_wsgi_request_object(request, method, url, headers, body)
 
 

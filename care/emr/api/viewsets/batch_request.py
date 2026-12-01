@@ -6,6 +6,13 @@ from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet
 
 from care.emr.api.viewsets.base import emr_exception_handler
+from care.emr.services.idempotency import (
+    IdempotencyConflictError,
+    compute_request_hash,
+    extract_idempotency_key,
+    get_idempotency_record,
+    save_idempotency_record,
+)
 from care.emr.utils.batch_requests import execute_batch_requests
 
 
@@ -13,6 +20,7 @@ class Request(BaseModel):
     url: str
     method: str
     body: dict = {}
+    headers: dict[str, str] = {}
     reference_id: str
 
 
@@ -39,10 +47,21 @@ class BatchRequestView(GenericViewSet):
     )
     def create(self, request, *args, **kwargs):
         requests = BatchRequest(**request.data)
+        idem_key = extract_idempotency_key(request)
+        req_hash = compute_request_hash(request.data) if idem_key else None
+        scope = f"batch:{request.user.id}"
         errored = False
         loop = 0
         try:
             with transaction.atomic():
+                if idem_key:
+                    existing = get_idempotency_record(scope, idem_key)
+                    if existing:
+                        if existing.request_hash != req_hash:
+                            raise IdempotencyConflictError
+                        return Response(
+                            existing.response_body, status=existing.response_status
+                        )
                 responses = execute_batch_requests(request, requests)
                 structured_responses = []
                 for response in responses:
@@ -66,6 +85,14 @@ class BatchRequestView(GenericViewSet):
                     loop += 1
                 if errored:
                     raise HandledError
+                if idem_key:
+                    save_idempotency_record(
+                        scope,
+                        idem_key,
+                        req_hash,
+                        200,
+                        {"results": structured_responses},
+                    )
         except HandledError:
             return Response({"results": structured_responses}, status=400)
         except UnHandledError:
