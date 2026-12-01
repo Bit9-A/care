@@ -10,7 +10,6 @@ from care.emr.resources.common.quantity import Quantity, Ratio
 from care.emr.resources.inventory.product_knowledge.valueset import (
     CARE_NUTRIENTS_VALUESET,
     CARE_SUBSTANCE_VALUSET,
-    MEDICATION_FORM_CODES,
 )
 from care.emr.resources.observation.valueset import CARE_UCUM_UNITS
 from care.emr.resources.resource_category.spec import ResourceCategoryReadSpec
@@ -83,7 +82,7 @@ class DrugCharacteristic(BaseModel):
 
 
 class ProductDefinitionSpec(BaseModel):
-    dosage_form: ValueSetBoundCoding[MEDICATION_FORM_CODES.slug] | None
+    dosage_form: Coding | None = None
     intended_routes: list[Coding] = []
     ingredients: list[ProductIngredient] = []
     nutrients: list[ProductNutrient] = []

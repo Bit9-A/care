@@ -16,8 +16,13 @@ from care.emr.resources.inventory.inventory_item.spec import (
     InventoryItemStatusOptions,
     InventoryItemWriteSpec,
 )
+from care.emr.services.inventory_analytics import (
+    build_rotation_context,
+    compute_item_analytics,
+    parse_rotation_window,
+)
 from care.security.authorization.base import AuthorizationController
-from care.utils.filters.dummy_filter import DummyBooleanFilter
+from care.utils.filters.dummy_filter import DummyBooleanFilter, DummyCharFilter
 from care.utils.shortcuts import get_object_or_404
 
 
@@ -32,6 +37,8 @@ class InventoryItemFilters(filters.FilterSet):
     net_content_gt = filters.NumberFilter(field_name="net_content", lookup_expr="gt")
     low_stock = filters.BooleanFilter(method="filter_low_stock")
     include_children = DummyBooleanFilter()
+    rotation = DummyCharFilter()
+    rotation_window_days = DummyCharFilter()
 
     def filter_low_stock(self, queryset, name, value):
         if value is None:
@@ -85,7 +92,10 @@ class InventoryItemViewSet(EMRRetrieveMixin, EMRListMixin, EMRBaseViewSet):
             )
 
     def get_queryset(self):
-        queryset = super().get_queryset()
+        queryset = super().get_queryset().select_related(
+            "product__product_knowledge__category",
+            "location",
+        )
         location = self.get_location_obj()
         if self.action == "list":
             self.authorize_location_read(location)
@@ -100,6 +110,62 @@ class InventoryItemViewSet(EMRRetrieveMixin, EMRListMixin, EMRBaseViewSet):
             else:
                 queryset = queryset.filter(location=location)
         return queryset
+
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        location = self.get_location_obj()
+        include_children = (
+            request.GET.get("include_children", "false").lower() == "true"
+        )
+        window_days = parse_rotation_window(request.GET.get("rotation_window_days"))
+        rotation_filter = (request.GET.get("rotation") or "").strip().lower()
+
+        if rotation_filter in {"high", "medium", "low", "no_data"}:
+            all_items = list(queryset)
+            pk_ids = list({it.product.product_knowledge_id for it in all_items})
+            rot_ctx = build_rotation_context(
+                location=location,
+                product_knowledge_ids=pk_ids,
+                window_days=window_days,
+                include_children=include_children,
+            )
+            filtered = []
+            for it in all_items:
+                analytics = compute_item_analytics(
+                    it, rot_ctx.get(it.product.product_knowledge_id)
+                )
+                if analytics["rotation_level"] == rotation_filter:
+                    it._analytics = analytics  # noqa: SLF001
+                    filtered.append(it)
+            paginator = self.pagination_class()
+            page = paginator.paginate_queryset(filtered, request)
+            data = [
+                self.get_read_pydantic_model().serialize(obj).to_json() for obj in page
+            ]
+            return paginator.get_paginated_response(data)
+
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(queryset, request)
+        if page is not None:
+            pk_ids = list({it.product.product_knowledge_id for it in page})
+            rot_ctx = build_rotation_context(
+                location=location,
+                product_knowledge_ids=pk_ids,
+                window_days=window_days,
+                include_children=include_children,
+            )
+            for it in page:
+                it._analytics = compute_item_analytics(  # noqa: SLF001
+                    it, rot_ctx.get(it.product.product_knowledge_id)
+                )
+            data = [
+                self.get_read_pydantic_model().serialize(obj).to_json() for obj in page
+            ]
+            return paginator.get_paginated_response(data)
+        data = [
+            self.get_read_pydantic_model().serialize(obj).to_json() for obj in queryset
+        ]
+        return Response(data)
 
     @action(detail=True, methods=["POST"])
     def quarantine(self, request, *args, **kwargs):
