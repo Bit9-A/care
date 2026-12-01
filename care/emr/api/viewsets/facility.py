@@ -1,10 +1,13 @@
+from uuid import UUID
+
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
+from django.utils import timezone
 from django.utils.decorators import method_decorator
-from django_filters import CharFilter, FilterSet, NumberFilter
+from django_filters import CharFilter, Filter, FilterSet, NumberFilter
 from django_filters import rest_framework as filters
 from django_filters.rest_framework import DjangoFilterBackend
-from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import filters as drf_filters
 from rest_framework import serializers
 from rest_framework.decorators import action, parser_classes
@@ -26,10 +29,17 @@ from care.emr.resources.facility.spec import (
     FacilityRetrieveSpec,
 )
 from care.emr.resources.user.spec import PublicUserReadSpec, UserRetrieveSpec, UserSpec
-from care.facility.models import Facility, FacilityWorkingHours
+from care.facility.models import (
+    Facility,
+    FacilityFeature,
+    FacilityWorkingHours,
+    Specialty,
+)
 from care.security.authorization import AuthorizationController
 from care.users.models import User
 from care.utils.file_uploads.cover_image import delete_cover_image, upload_cover_image
+from care.utils.filters.array import ArrayContainsFilter
+from care.utils.filters.multiselect import MultiSelectFilter
 from care.utils.models.validators import (
     cover_image_validator,
     custom_image_extension_validator,
@@ -63,22 +73,215 @@ class FacilityImageUploadSerializer(serializers.ModelSerializer):
         return facility
 
 
+def filter_facilities_by_organization(queryset, organization_external_id):
+    """Narrow ``queryset`` to facilities belonging to an organization subtree.
+
+    Shared by ``GeoOrganizationFilter`` and the ``filter_options`` actions so
+    both answer the same way: an empty value is a no-op, an unknown or
+    malformed ``external_id`` is a 404 (never a silently wider scope), and a
+    known one filters on ``geo_organization_cache`` overlap.
+    """
+    if not organization_external_id:
+        return queryset
+    organization = get_object_or_404(Organization, external_id=organization_external_id)
+    return queryset.filter(geo_organization_cache__overlap=[organization.id])
+
+
 class GeoOrganizationFilter(filters.UUIDFilter):
     def filter(self, qs, value):
-        if value:
-            organization = get_object_or_404(Organization, external_id=value)
-            return qs.filter(geo_organization_cache__overlap=[organization.id])
-        return qs
+        return filter_facilities_by_organization(qs, value)
+
+
+class IntegerMultiSelectFilter(MultiSelectFilter):
+    """``MultiSelectFilter`` for integer columns.
+
+    ``__in`` casts tokens with ``int()`` while the query is built, so a stray
+    token like ``?classification=abc`` would surface as a 500 on the public
+    endpoint. Malformed input is ignored instead, mirroring the forgiving
+    behaviour of ``ArrayContainsFilter``.
+    """
+
+    def filter(self, qs, value):
+        if not value:
+            return qs
+        try:
+            [int(token) for token in value.split(",")]
+        except ValueError:
+            return qs
+        return super().filter(qs, value)
+
+
+class SpecialtyFilter(Filter):
+    """OR filter over facility specialties, keyed by ``Specialty.external_id``.
+
+    Uses a correlated ``EXISTS`` instead of a join so a facility matched by
+    several specialties is not duplicated and pagination ``count`` stays exact
+    without ``.distinct()``.
+    """
+
+    def filter(self, qs, value):
+        if not value:
+            return qs
+        try:
+            external_ids = [UUID(token) for token in value.split(",")]
+        except ValueError:
+            return qs
+        return qs.filter(
+            Exists(
+                Specialty.objects.filter(
+                    external_id__in=external_ids,
+                    facilities=OuterRef("pk"),
+                )
+            )
+        )
+
+
+class OpenNowFilter(filters.BooleanFilter):
+    """Facilities open at the server's local time.
+
+    ``false`` (and an absent value) are no-ops. Facilities without any
+    working-hours row are excluded, which is intended.
+    """
+
+    def filter(self, qs, value):
+        if not value:
+            return qs
+        now = timezone.localtime()
+        return qs.filter(
+            Exists(
+                FacilityWorkingHours.objects.filter(
+                    facility=OuterRef("pk"),
+                    day_of_week=now.weekday(),
+                    is_closed=False,
+                ).filter(
+                    # The DB constraints forbid overnight ranges, so the naive
+                    # ``open_time <= now < close_time`` comparison is enough.
+                    Q(is_24_hours=True)
+                    | Q(open_time__lte=now.time(), close_time__gt=now.time())
+                )
+            )
+        )
+
+
+class OpenDaysFilter(Filter):
+    """Facilities open at some point on any of the given ISO weekdays."""
+
+    def filter(self, qs, value):
+        if not value:
+            return qs
+        try:
+            days = [int(token) for token in value.split(",")]
+        except ValueError:
+            return qs
+        return qs.filter(
+            Exists(
+                FacilityWorkingHours.objects.filter(
+                    facility=OuterRef("pk"),
+                    day_of_week__in=days,
+                    is_closed=False,
+                )
+            )
+        )
 
 
 class FacilityFilters(filters.FilterSet):
     name = CharFilter(field_name="name", lookup_expr="icontains")
     facility_type = NumberFilter(field_name="facility_type")
+    classification = IntegerMultiSelectFilter(field_name="classification")
+    features = ArrayContainsFilter(field_name="features")
+    specialties = SpecialtyFilter()
     organization = GeoOrganizationFilter()
     phone_number = CharFilter(field_name="phone_number", lookup_expr="iexact")
+    open_now = OpenNowFilter()
+    open_days = OpenDaysFilter()
 
 
-class FacilityViewSet(EMRModelViewSet):
+class FacilityFilterOptionsSpecialtySerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    name = serializers.CharField()
+
+
+class FacilityFilterOptionsSerializer(serializers.Serializer):
+    """Filter values that exist inside one facility scope."""
+
+    facility_types = serializers.ListField(child=serializers.IntegerField())
+    classifications = serializers.ListField(child=serializers.IntegerField())
+    features = serializers.ListField(child=serializers.IntegerField())
+    specialties = FacilityFilterOptionsSpecialtySerializer(many=True)
+
+
+def build_facility_filter_options(queryset):
+    """Collect the filter values that actually exist in ``queryset``.
+
+    Shared by both facility viewsets so the payload shape stays identical.
+    Only aggregations and existence checks are issued: no facility row is
+    fetched and no query runs per facility.
+    """
+    # Default ordering (``-id``) would be dragged into the DISTINCT selects,
+    # breaking the de-duplication, so it is dropped explicitly.
+    base = queryset.order_by()
+
+    facility_types = sorted(base.values_list("facility_type", flat=True).distinct())
+    classifications = sorted(
+        classification
+        for classification in base.values_list("classification", flat=True).distinct()
+        if classification is not None
+    )
+    # One existence check per known feature (6 today) instead of a join, which
+    # keeps the result to the ids that actually occur in the scope.
+    features = [
+        feature.value
+        for feature in FacilityFeature
+        if base.filter(features__contains=[feature.value]).exists()
+    ]
+    specialties = [
+        {"id": str(row["external_id"]), "name": row["name"]}
+        for row in Specialty.objects.filter(facilities__in=base)
+        .order_by("name")
+        .values("external_id", "name")
+        .distinct()
+    ]
+    return {
+        "facility_types": facility_types,
+        "classifications": classifications,
+        "features": features,
+        "specialties": specialties,
+    }
+
+
+class FacilityFilterOptionsMixin:
+    # No class docstring on purpose: drf-spectacular uses it as the description
+    # of *every* operation of the viewset, not just ``filter_options``.
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="organization",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Organization external_id to scope the options to.",
+            )
+        ],
+        responses={200: FacilityFilterOptionsSerializer},
+    )
+    @action(methods=["GET"], detail=False)
+    def filter_options(self, request, *args, **kwargs):
+        """Filter values that exist in the current scope.
+
+        The payload describes the whole scope, so only ``organization`` is
+        honoured: every other query param is ignored on purpose and the options
+        are computed from ``get_queryset()`` (visibility rules included), never
+        from ``filter_queryset()``. An unknown or malformed ``organization`` is
+        a 404, matching ``GeoOrganizationFilter``.
+        """
+        queryset = filter_facilities_by_organization(
+            self.get_queryset(), request.query_params.get("organization")
+        )
+        return Response(build_facility_filter_options(queryset))
+
+
+class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
     database_model = Facility
     pydantic_model = FacilityCreateSpec
     pydantic_read_model = FacilityReadSpec
@@ -261,7 +464,7 @@ class FacilityUsersViewSet(EMRModelReadOnlyViewSet):
         )
 
 
-class AllFacilityViewSet(EMRModelReadOnlyViewSet):
+class AllFacilityViewSet(FacilityFilterOptionsMixin, EMRModelReadOnlyViewSet):
     permission_classes = ()
     authentication_classes = ()
 

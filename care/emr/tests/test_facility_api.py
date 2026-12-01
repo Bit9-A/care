@@ -1,9 +1,12 @@
 import json
+from datetime import datetime, time
 from unittest import mock
 
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 
+from care.facility.models import FacilityWorkingHours, Specialty
 from care.facility.models.facility import (
     REVERSE_FACILITY_CLASSIFICATIONS,
     REVERSE_FACILITY_TYPES,
@@ -242,6 +245,24 @@ class TestFacilityViewSet(CareAPITestBase):
             any(r["id"] == str(facility.external_id) for r in response.data["results"])
         )
 
+    def test_filter_by_classification_and_features(self):
+        self.facility.classification = 1
+        self.facility.features = [3]
+        self.facility.save()
+        facility = self.create_facility(
+            user=self.superuser,
+            name="Filtered Facility",
+            facility_type=900,
+            classification=4,
+            features=[3, 5],
+        )
+        response = self.client.get(
+            self.base_url, {"classification": "4", "features": "3,5"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(response.data["results"][0]["id"], str(facility.external_id))
+
     def test_delete_cover_image_when_none(self):
         url = reverse("facility-cover-image", args=[self.facility.external_id])
         response = self.client.delete(url)
@@ -284,3 +305,440 @@ class TestAllFacilityViewSet(CareAPITestBase):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         for r in response.data["results"]:
             self.assertIn("Public", r["name"])
+
+    def _hide_fixture_facility(self):
+        """Keep the setUp facility out of filter assertions (it has random data)."""
+        self.facility.is_public = False
+        self.facility.save(update_fields=["is_public"])
+
+    def _public_facility(self, name, **kwargs):
+        return self.create_facility(
+            user=self.superuser, name=name, is_public=True, **kwargs
+        )
+
+    def _result_ids(self, response):
+        return [r["id"] for r in response.data["results"]]
+
+    def test_filter_by_classification(self):
+        self._hide_fixture_facility()
+        type_one = self._public_facility("Type One", classification=1)
+        type_three = self._public_facility("Type Three", classification=3)
+
+        response = self.client.get(self.base_url, {"classification": "3"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._result_ids(response), [str(type_three.external_id)])
+        self.assertEqual(response.data["count"], 1)
+
+        response = self.client.get(self.base_url, {"classification": "1,3"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertIn(str(type_one.external_id), ids)
+        self.assertIn(str(type_three.external_id), ids)
+        self.assertEqual(response.data["count"], 2)
+
+    def test_filter_by_features_requires_all(self):
+        self._hide_fixture_facility()
+        both = self._public_facility("CT and Maternity", features=[1, 2])
+        only_ct = self._public_facility("CT only", features=[1])
+
+        response = self.client.get(self.base_url, {"features": "1,2"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._result_ids(response), [str(both.external_id)])
+        self.assertEqual(response.data["count"], 1)
+
+        response = self.client.get(self.base_url, {"features": "1"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertIn(str(both.external_id), ids)
+        self.assertIn(str(only_ct.external_id), ids)
+
+    def test_filter_by_specialties_is_or(self):
+        cardiology = Specialty.objects.create(name="Cardiology")
+        dermatology = Specialty.objects.create(name="Dermatology")
+        self.facility.specialties.set([cardiology, dermatology])
+        cardio_facility = self._public_facility("Cardio Facility")
+        cardio_facility.specialties.add(cardiology)
+        derma_facility = self._public_facility("Derma Facility")
+        derma_facility.specialties.add(dermatology)
+        other_facility = self._public_facility("Other Facility")
+
+        response = self.client.get(
+            self.base_url,
+            {"specialties": f"{cardiology.external_id},{dermatology.external_id}"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # self.facility matches both specialties but must be counted once.
+        self.assertEqual(response.data["count"], 3)
+        ids = self._result_ids(response)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn(str(self.facility.external_id), ids)
+        self.assertIn(str(cardio_facility.external_id), ids)
+        self.assertIn(str(derma_facility.external_id), ids)
+        self.assertNotIn(str(other_facility.external_id), ids)
+
+        response = self.client.get(
+            self.base_url, {"specialties": str(dermatology.external_id)}
+        )
+        self.assertEqual(
+            sorted(self._result_ids(response)),
+            sorted([str(self.facility.external_id), str(derma_facility.external_id)]),
+        )
+
+    def test_filter_open_now(self):
+        today = timezone.localtime().weekday()
+        open_facility = self._public_facility("Open 24h")
+        FacilityWorkingHours.objects.create(
+            facility=open_facility, day_of_week=today, is_24_hours=True
+        )
+        closed_facility = self._public_facility("Closed Today")
+        FacilityWorkingHours.objects.create(
+            facility=closed_facility, day_of_week=today, is_closed=True
+        )
+
+        response = self.client.get(self.base_url, {"open_now": "true"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertIn(str(open_facility.external_id), ids)
+        self.assertNotIn(str(closed_facility.external_id), ids)
+        # No working-hours rows at all -> excluded.
+        self.assertNotIn(str(self.facility.external_id), ids)
+
+    @mock.patch("care.emr.api.viewsets.facility.timezone.localtime")
+    def test_filter_open_now_compares_current_time(self, mock_localtime):
+        # 2026-12-01 is a Tuesday (ISO weekday 1).
+        mock_localtime.return_value = datetime(2026, 12, 1, 10, 0)
+        self._hide_fixture_facility()
+        within = self._public_facility("Within Hours")
+        FacilityWorkingHours.objects.create(
+            facility=within,
+            day_of_week=1,
+            open_time=time(9, 0),
+            close_time=time(11, 0),
+        )
+        later = self._public_facility("Opens Later")
+        FacilityWorkingHours.objects.create(
+            facility=later,
+            day_of_week=1,
+            open_time=time(11, 0),
+            close_time=time(13, 0),
+        )
+        other_day = self._public_facility("Other Day")
+        FacilityWorkingHours.objects.create(
+            facility=other_day,
+            day_of_week=2,
+            open_time=time(9, 0),
+            close_time=time(11, 0),
+        )
+
+        response = self.client.get(self.base_url, {"open_now": "true"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._result_ids(response), [str(within.external_id)])
+
+    def test_filter_open_now_false_is_noop(self):
+        response = self.client.get(self.base_url, {"open_now": "false"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertIn(str(self.facility.external_id), ids)
+
+    def test_filter_open_days(self):
+        self._hide_fixture_facility()
+        monday = self._public_facility("Monday Facility")
+        FacilityWorkingHours.objects.create(
+            facility=monday, day_of_week=0, open_time=time(9, 0), close_time=time(13, 0)
+        )
+        tuesday = self._public_facility("Tuesday Facility")
+        FacilityWorkingHours.objects.create(
+            facility=tuesday,
+            day_of_week=1,
+            open_time=time(9, 0),
+            close_time=time(13, 0),
+        )
+        closed_monday = self._public_facility("Closed Monday")
+        FacilityWorkingHours.objects.create(
+            facility=closed_monday, day_of_week=0, is_closed=True
+        )
+
+        response = self.client.get(self.base_url, {"open_days": "0"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(self._result_ids(response), [str(monday.external_id)])
+
+        response = self.client.get(self.base_url, {"open_days": "0,1"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 2)
+        ids = self._result_ids(response)
+        self.assertIn(str(monday.external_id), ids)
+        self.assertIn(str(tuesday.external_id), ids)
+        self.assertNotIn(str(closed_monday.external_id), ids)
+
+    def test_filter_combined_keeps_count_correct(self):
+        self._hide_fixture_facility()
+        matching = self._public_facility("Matching", facility_type=900, features=[1, 2])
+        FacilityWorkingHours.objects.create(
+            facility=matching,
+            day_of_week=2,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+        )
+        wrong_type = self._public_facility(
+            "Wrong Type", facility_type=3, features=[1, 2]
+        )
+        FacilityWorkingHours.objects.create(
+            facility=wrong_type,
+            day_of_week=2,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+        )
+        missing_feature = self._public_facility(
+            "Missing Feature", facility_type=900, features=[1]
+        )
+        FacilityWorkingHours.objects.create(
+            facility=missing_feature,
+            day_of_week=2,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+        )
+        wrong_day = self._public_facility(
+            "Wrong Day", facility_type=900, features=[1, 2]
+        )
+        FacilityWorkingHours.objects.create(
+            facility=wrong_day,
+            day_of_week=4,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+        )
+
+        response = self.client.get(
+            self.base_url,
+            {"facility_type": "900", "features": "1,2", "open_days": "2"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 1)
+        self.assertEqual(self._result_ids(response), [str(matching.external_id)])
+
+    def test_malformed_filters_are_ignored(self):
+        response = self.client.get(
+            self.base_url,
+            {
+                "classification": "abc",
+                "features": "1,x",
+                "specialties": "not-a-uuid",
+                "open_days": "monday",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertIn(str(self.facility.external_id), ids)
+        self.assertNotIn(str(self.private_facility.external_id), ids)
+
+
+class TestFacilityFilterOptions(CareAPITestBase):
+    def setUp(self):
+        super().setUp()
+        self.superuser = self.create_super_user()
+        self.client.force_authenticate(user=self.superuser)
+        self.organization = self.create_organization(org_type="govt")
+        self.other_organization = self.create_organization(org_type="govt")
+        self.url = reverse("facility-filter-options")
+
+    def _facility(self, name, organization=None, **kwargs):
+        return self.create_facility(
+            user=self.superuser,
+            name=name,
+            geo_organization=organization or self.organization,
+            **kwargs,
+        )
+
+    def test_returns_only_values_present_in_the_organization(self):
+        # Seed data already owns "Cardiología"/"Dermatología" (see migration
+        # 0492_seed_specialties), so the test rows need distinct names.
+        cardiology = Specialty.objects.create(name="Filtro Cardiología")
+        dermatology = Specialty.objects.create(name="Filtro Dermatología")
+        hospital = self._facility(
+            "Hospital", facility_type=900, classification=2, features=[1, 3]
+        )
+        hospital.specialties.add(cardiology)
+        clinic = self._facility(
+            "Clinic", facility_type=920, classification=1, features=[2]
+        )
+        clinic.specialties.add(cardiology)
+        outsider = self._facility(
+            "Outsider",
+            organization=self.other_organization,
+            facility_type=3,
+            features=[4],
+        )
+        outsider.specialties.add(dermatology)
+
+        response = self.client.get(
+            self.url, {"organization": str(self.organization.external_id)}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [900, 920])
+        self.assertEqual(response.data["classifications"], [1, 2])
+        self.assertEqual(response.data["features"], [1, 2, 3])
+        self.assertEqual(
+            response.data["specialties"],
+            [{"id": str(cardiology.external_id), "name": "Filtro Cardiología"}],
+        )
+
+    def test_without_organization_describes_the_whole_scope(self):
+        self._facility("In Org", facility_type=900, classification=1, features=[1])
+        self._facility(
+            "Other Org",
+            organization=self.other_organization,
+            facility_type=920,
+            classification=2,
+            features=[6],
+        )
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [900, 920])
+        self.assertEqual(response.data["classifications"], [1, 2])
+        self.assertEqual(response.data["features"], [1, 6])
+
+    def test_other_query_params_are_ignored(self):
+        self._facility("Hospital", facility_type=900, classification=2, features=[1, 3])
+        self._facility("Otro", facility_type=3, features=[4])
+
+        response = self.client.get(
+            self.url,
+            {
+                "organization": str(self.organization.external_id),
+                "facility_type": "3",
+                "classification": "4",
+                "features": "4",
+                "specialties": "00000000-0000-0000-0000-000000000000",
+                "name": "Hospital",
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [3, 900])
+        self.assertEqual(response.data["classifications"], [2])
+        self.assertEqual(response.data["features"], [1, 3, 4])
+
+    def test_empty_scope_returns_empty_lists(self):
+        empty_organization = self.create_organization(org_type="govt")
+
+        response = self.client.get(
+            self.url, {"organization": str(empty_organization.external_id)}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [])
+        self.assertEqual(response.data["classifications"], [])
+        self.assertEqual(response.data["features"], [])
+        self.assertEqual(response.data["specialties"], [])
+
+    def test_unknown_organization_returns_404(self):
+        response = self.client.get(
+            self.url, {"organization": "3f8b7c1e-0000-4000-8000-000000000000"}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_malformed_organization_returns_404(self):
+        response = self.client.get(self.url, {"organization": "not-a-uuid"})
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_facilities_without_features_or_classification_do_not_pollute(self):
+        self._facility("Bare", facility_type=3, features=None, classification=None)
+        self._facility("Hospital", facility_type=900, classification=2, features=[1])
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [3, 900])
+        self.assertEqual(response.data["classifications"], [2])
+        self.assertEqual(response.data["features"], [1])
+        self.assertEqual(response.data["specialties"], [])
+
+
+class TestAllFacilityFilterOptions(CareAPITestBase):
+    def setUp(self):
+        super().setUp()
+        self.superuser = self.create_super_user()
+        self.organization = self.create_organization(org_type="govt")
+        self.other_organization = self.create_organization(org_type="govt")
+        self.url = reverse("getallfacilities-filter-options")
+
+    def _facility(self, name, organization=None, is_public=True, **kwargs):
+        return self.create_facility(
+            user=self.superuser,
+            name=name,
+            is_public=is_public,
+            geo_organization=organization or self.organization,
+            **kwargs,
+        )
+
+    def test_only_public_facilities_contribute(self):
+        # Migration 0492_seed_specialties already owns the plain names.
+        cardiology = Specialty.objects.create(name="Público Cardiología")
+        dermatology = Specialty.objects.create(name="Privado Dermatología")
+        public = self._facility(
+            "Public Hospital", facility_type=900, classification=2, features=[1]
+        )
+        public.specialties.add(cardiology)
+        private = self._facility(
+            "Private Hospital",
+            is_public=False,
+            facility_type=920,
+            classification=4,
+            features=[6],
+        )
+        private.specialties.add(dermatology)
+
+        response = self.client.get(self.url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [900])
+        self.assertEqual(response.data["classifications"], [2])
+        self.assertEqual(response.data["features"], [1])
+        self.assertEqual(
+            response.data["specialties"],
+            [{"id": str(cardiology.external_id), "name": "Público Cardiología"}],
+        )
+
+    def test_organization_param_scopes_public_options(self):
+        self._facility("Here", facility_type=900, classification=1, features=[1])
+        self._facility(
+            "Elsewhere",
+            organization=self.other_organization,
+            facility_type=920,
+            classification=2,
+            features=[6],
+        )
+
+        response = self.client.get(
+            self.url, {"organization": str(self.other_organization.external_id)}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [920])
+        self.assertEqual(response.data["classifications"], [2])
+        self.assertEqual(response.data["features"], [6])
+
+    def test_empty_scope_returns_empty_lists(self):
+        empty_organization = self.create_organization(org_type="govt")
+
+        response = self.client.get(
+            self.url, {"organization": str(empty_organization.external_id)}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [])
+        self.assertEqual(response.data["classifications"], [])
+        self.assertEqual(response.data["features"], [])
+        self.assertEqual(response.data["specialties"], [])
+
+    def test_unknown_organization_returns_404(self):
+        response = self.client.get(
+            self.url, {"organization": "3f8b7c1e-0000-4000-8000-000000000000"}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
