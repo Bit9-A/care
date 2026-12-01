@@ -15,6 +15,8 @@ class InventoryItem(EMRBaseModel):
         on_delete=models.PROTECT,
     )
     status = models.CharField(max_length=255)
+    status_reason = models.CharField(max_length=64, null=True, blank=True)
+    status_note = models.TextField(null=True, blank=True)
     net_content = models.DecimalField(
         default=Decimal(0), max_digits=20, decimal_places=6
     )

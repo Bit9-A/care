@@ -142,6 +142,9 @@ class Command(BaseCommand):
                     full_pk_slug = ProductKnowledge.calculate_slug_from_facility(
                         facility.external_id, slug_val
                     )
+                    control_type = (
+                        "psychotropic" if cat_key == "mpps-psicotropicos" else None
+                    )
                     _, created = ProductKnowledge.objects.update_or_create(
                         slug=full_pk_slug,
                         defaults={
@@ -151,6 +154,7 @@ class Command(BaseCommand):
                             "product_type": "medication",
                             "base_unit": base_unit,
                             "min_stock": min_stock,
+                            "control_type": control_type,
                             "alternate_identifier": alt_id,
                             "category": cat_map[cat_key],
                         },

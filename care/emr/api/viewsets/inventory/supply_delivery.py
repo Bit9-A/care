@@ -22,6 +22,9 @@ from care.emr.models.supply_request import RequestOrder
 from care.emr.resources.inventory.inventory_item.create_inventory_item import (
     create_inventory_item,
 )
+from care.emr.resources.inventory.inventory_item.spec import (
+    InventoryItemStatusOptions,
+)
 from care.emr.resources.inventory.inventory_item.sync_inventory_item import (
     sync_inventory_item,
 )
@@ -107,6 +110,11 @@ class SupplyDeliveryViewSet(
             raise ValidationError(
                 "Supplied inventory item is not part of the origin or its children"
             )
+        if (
+            instance.order.order_type != "adjustment"
+            and inventory_item.status == InventoryItemStatusOptions.quarantined.value
+        ):
+            raise ValidationError("No se puede transferir un lote en cuarentena.")
         if inventory_item.net_content < Decimal(instance.supplied_item_quantity):
             raise ValidationError("Insufficient stock")
 

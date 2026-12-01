@@ -107,6 +107,7 @@ class BaseProductKnowledgeSpec(EMRResource):
     names: list[ProductName] | None = None
     storage_guidelines: list[StorageGuideline] | None = None
     definitional: ProductDefinitionSpec | None = None
+    control_type: str | None = None
 
 
 class ProductKnowledgeUpdateSpec(BaseProductKnowledgeSpec):
@@ -136,6 +137,7 @@ class ProductKnowledgeReadSpec(BaseProductKnowledgeSpec):
     """Invoice read specification"""
 
     is_instance_level: bool
+    is_controlled: bool = False
     category: dict | None = None
 
     slug_config: dict
@@ -144,6 +146,7 @@ class ProductKnowledgeReadSpec(BaseProductKnowledgeSpec):
     @classmethod
     def perform_extra_serialization(cls, mapping, obj):
         mapping["id"] = obj.external_id
+        mapping["is_controlled"] = obj.is_controlled
         if obj.facility_id:
             mapping["is_instance_level"] = False
         else:

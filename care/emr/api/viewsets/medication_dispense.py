@@ -31,9 +31,13 @@ from care.emr.resources.charge_item.spec import (
     ChargeItemStatusOptions,
 )
 from care.emr.resources.encounter.spec import EncounterListSpec
+from care.emr.resources.inventory.inventory_item.spec import (
+    InventoryItemStatusOptions,
+)
 from care.emr.resources.inventory.inventory_item.sync_inventory_item import (
     sync_inventory_item,
 )
+from care.emr.resources.inventory.product.spec import ProductStatusOptions
 from care.emr.resources.medication.dispense.dispense_order import (
     MedicationDispenseOrderStatusOptions,
 )
@@ -46,6 +50,14 @@ from care.emr.resources.medication.dispense.spec import (
     MedicationDispenseWriteSpec,
 )
 from care.emr.resources.medication.request.spec import MedicationRequestDispenseStatus
+from care.emr.services.controlled_pharmacy import (
+    validate_and_create_controlled_record,
+)
+from care.emr.services.idempotency import (
+    IdempotencyConflictError,
+    compute_request_hash,
+    extract_idempotency_key,
+)
 from care.security.authorization.base import AuthorizationController
 from care.utils.filters.dummy_filter import DummyBooleanFilter, DummyUUIDFilter
 from care.utils.filters.multiselect import MultiSelectFilter
@@ -99,7 +111,40 @@ class MedicationDispenseViewSet(
         ]:
             raise ValidationError("Dispense order is abandoned or entered in error")
 
+    def create(self, request, *args, **kwargs):
+        idem_key = extract_idempotency_key(
+            request, fallback=request.data.get("idempotency_key")
+        )
+        if idem_key:
+            instance = self.pydantic_model(**request.data)
+            self.authorize_create(instance)
+            location_obj = get_object_or_404(
+                FacilityLocation, external_id=instance.location
+            )
+            req_hash = compute_request_hash(request.data)
+            existing = MedicationDispense.objects.filter(
+                location=location_obj,
+                idempotency_key=idem_key,
+                deleted=False,
+            ).first()
+            if existing:
+                if (
+                    existing.idempotency_request_hash
+                    and existing.idempotency_request_hash != req_hash
+                ):
+                    raise IdempotencyConflictError
+                return Response(
+                    self.pydantic_retrieve_model.serialize(existing).to_json()
+                )
+        return super().create(request, *args, **kwargs)
+
     def perform_create(self, instance):
+        idem_key = extract_idempotency_key(
+            self.request, fallback=instance.idempotency_key
+        )
+        if idem_key:
+            instance.idempotency_key = idem_key
+            instance.idempotency_request_hash = compute_request_hash(self.request.data)
         with DispenseOrderLock([instance.order_id]) as lock:
             order = lock.orders.get(instance.order_id)
             self.validate_order(order)
@@ -120,11 +165,32 @@ class MedicationDispenseViewSet(
 
     def create_with_inventory_lock(self, instance):
         with InventoryItemLock(instance.item):
+            if instance.item.status != InventoryItemStatusOptions.active.value:
+                raise ValidationError(
+                    "No se puede dispensar un lote en cuarentena o inactivo."
+                )
+            if instance.item.product.status != ProductStatusOptions.active.value:
+                raise ValidationError("No se puede dispensar un producto inactivo.")
             self.validate_product_not_expired(instance.item.product)
             net_content = instance.item.net_content
             if Decimal(net_content) < Decimal(instance.quantity):
                 raise ValidationError("Inventory item does not have enough stock")
             super().perform_create(instance)
+            if (
+                instance.item.product.product_knowledge.is_controlled
+                and instance.status not in MEDICATION_DISPENSE_CANCELLED_STATUSES
+            ):
+                controlled = getattr(instance, "_controlled_payload", {}) or {}
+                validate_and_create_controlled_record(
+                    user=self.request.user,
+                    dispense_obj=instance,
+                    retained_prescription_number=controlled.get(
+                        "retained_prescription_number"
+                    ),
+                    recipient_name=controlled.get("recipient_name"),
+                    recipient_cedula=controlled.get("recipient_cedula"),
+                    prescriber_external_id=controlled.get("prescriber_external_id"),
+                )
             if instance.item.product.charge_item_definition:
                 charge_item = apply_charge_item_definition(
                     instance.item.product.charge_item_definition,
