@@ -18,6 +18,7 @@ from care.fixtures.constants import (
     HealthcareServiceInternalType,
 )
 from care.fixtures.context import care_fixture_context
+from care.fixtures.scripts.tachira_identificadores import load_identificadores_ve
 
 
 def log(message):
@@ -181,6 +182,9 @@ def load_fixtures(base):  # noqa: PLR0915, PLR0912
 
     setup_managing_organization(base, role_orgs, geo_organization.id, password)
     log("Loading managing organization completed")
+
+    load_identificadores_ve(base)
+    log("Loading Venezuelan patient identifiers completed")
 
     log("\n" + "=" * 55)
     log(f"  {'Username':<25} {'Password':<15} {'Role'}")

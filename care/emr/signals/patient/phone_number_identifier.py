@@ -14,7 +14,7 @@ from care.emr.signals.patient.base import BasePatientIdentifierConfig
 class PhoneNumberIdentifierConfig(BasePatientIdentifierConfig):
     IDENTIFIER_SYSTEM = "system.care.ohc.network/patient-phone-number"
     CACHED_CONFIG = {}
-    DISPLAY = "Patient Phone Number"
+    DISPLAY = "Número de teléfono"
     RETRIEVE_WITH_YOB = True
     PARTIAL_SEARCH = False
 

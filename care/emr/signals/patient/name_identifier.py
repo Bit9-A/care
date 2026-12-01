@@ -14,7 +14,7 @@ from care.emr.signals.patient.base import BasePatientIdentifierConfig
 class NameIdentifierConfig(BasePatientIdentifierConfig):
     IDENTIFIER_SYSTEM = "system.care.ohc.network/patient-name"
     CACHED_CONFIG = {}
-    DISPLAY = "Patient Name"
+    DISPLAY = "Nombre del paciente"
     RETRIEVE_WITH_YOB = False
     PARTIAL_SEARCH = True
 
