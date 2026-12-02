@@ -14,7 +14,7 @@ from pydantic import UUID4, BaseModel, Field
 from rest_framework import filters as drf_filters
 from rest_framework import serializers
 from rest_framework.decorators import action, parser_classes
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 
@@ -86,6 +86,14 @@ class FacilityImageUploadSerializer(serializers.ModelSerializer):
         return facility
 
 
+# Upper bound on the number of ``asics`` tokens a single request may carry.
+# ``AllFacilityViewSet`` is unauthenticated and the ``geo_organization_cache``
+# array-containment scan has no GIN index, so the query cost grows with the
+# number of tokens; the cap keeps one anonymous request bounded. It counts
+# supplied tokens before dedup, so repeated ids cannot smuggle past it.
+MAX_ASIC_TOKENS = 100
+
+
 def filter_facilities_by_organizations(queryset, organization_external_ids):
     """Narrow ``queryset`` to facilities in any of the given organization subtrees.
 
@@ -95,12 +103,17 @@ def filter_facilities_by_organizations(queryset, organization_external_ids):
     One read resolves all ids. Per-id contract matches
     ``filter_facilities_by_organization``: empty tokens are ignored, an
     unknown or malformed ``external_id`` is a 404 (never a silently wider
-    scope).
+    scope), and more than ``MAX_ASIC_TOKENS`` tokens is a 400.
     """
+    tokens = [value for value in organization_external_ids if value]
+    if len(tokens) > MAX_ASIC_TOKENS:
+        message = (
+            f"Too many organization ids: {len(tokens)} supplied, at most "
+            f"{MAX_ASIC_TOKENS} are allowed."
+        )
+        raise ValidationError(message)
     external_ids: set[UUID] = set()
-    for value in organization_external_ids:
-        if not value:
-            continue
+    for value in tokens:
         if isinstance(value, UUID):
             external_ids.add(value)
             continue
@@ -148,7 +161,14 @@ class GeoOrganizationsFilter(Filter):
     ``filter`` runs. The ``asics`` scope follows the ``organization``
     contract, not the forgiving multi-select ones: unknown or malformed
     tokens are a 404 (never a silently wider scope), an empty value is a
-    no-op.
+    no-op, and more than ``MAX_ASIC_TOKENS`` tokens is a 400.
+
+    Tokens are bare ``external_id`` UUIDs with no surrounding whitespace:
+    ``" a"`` is a malformed token and therefore a 404. ``.strip()`` is
+    deliberately absent — ``joinList`` on the frontend emits ``a,b`` and
+    ``care.utils.filters.multiselect.MultiSelectFilter`` splits on ``,``
+    without stripping either, so accepting padding here would be divergence
+    for free.
     """
 
     def filter(self, qs, value):
@@ -334,8 +354,11 @@ class FacilityFilterOptionsMixin:
                 location=OpenApiParameter.QUERY,
                 required=False,
                 description=(
-                    "Comma-separated organization external_ids; keeps only "
-                    "facilities under any of those subtrees."
+                    "Comma-separated organization external_id UUIDs, with no "
+                    "surrounding whitespace; keeps only facilities under any "
+                    f"of those subtrees. At most {MAX_ASIC_TOKENS} tokens, "
+                    "over which the request is a 400. An unknown or malformed "
+                    "token is a 404; an empty value is a no-op."
                 ),
             ),
         ],
@@ -350,7 +373,8 @@ class FacilityFilterOptionsMixin:
         and the options are computed from ``get_queryset()`` (visibility rules
         included), never from ``filter_queryset()``. An unknown or malformed
         organization in either param is a 404, matching
-        ``GeoOrganizationFilter`` and ``GeoOrganizationsFilter``.
+        ``GeoOrganizationFilter`` and ``GeoOrganizationsFilter``, and more than
+        ``MAX_ASIC_TOKENS`` ``asics`` tokens is a 400.
         """
         queryset = filter_facilities_by_organization(
             self.get_queryset(), request.query_params.get("organization")

@@ -531,6 +531,61 @@ class TestAllFacilityViewSet(CareAPITestBase):
         self.assertIn(str(self.facility.external_id), ids)
         self.assertNotIn(str(self.private_facility.external_id), ids)
 
+    def test_filter_by_asics_unions_public_subtrees(self):
+        # Same ``FacilityFilters`` reaches the unauthenticated endpoint, so the
+        # union has to hold there too. ``getallfacilities`` narrows to
+        # ``is_public=True`` in ``get_queryset`` before the filterset runs, so
+        # a private facility inside a selected ASIC stays invisible: ``asics``
+        # can only shrink the public set, never widen it.
+        self._hide_fixture_facility()
+        asic_a = self.create_organization(org_type="govt")
+        asic_b = self.create_organization(org_type="govt")
+        child_of_a = self.create_organization(org_type="govt", parent=asic_a)
+        outside = self.create_organization(org_type="govt")
+
+        a_one = self._public_facility("ASIC A One", geo_organization=asic_a)
+        a_subtree = self._public_facility("ASIC A Subtree", geo_organization=child_of_a)
+        b_one = self._public_facility("ASIC B One", geo_organization=asic_b)
+        elsewhere = self._public_facility("Elsewhere", geo_organization=outside)
+        private_in_a = self.create_facility(
+            user=self.superuser,
+            name="Private In A",
+            is_public=False,
+            geo_organization=asic_a,
+        )
+
+        response = self.client.get(
+            self.base_url,
+            {"asics": f"{asic_a.external_id},{asic_b.external_id}"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(
+            sorted(ids),
+            sorted(
+                [
+                    str(a_one.external_id),
+                    str(a_subtree.external_id),
+                    str(b_one.external_id),
+                ]
+            ),
+        )
+        self.assertEqual(response.data["count"], 3)
+        self.assertNotIn(str(private_in_a.external_id), ids)
+        self.assertNotIn(str(elsewhere.external_id), ids)
+
+    def test_malformed_asic_is_404_unauthenticated(self):
+        # ``asics`` follows the scope-filter contract even anonymously: a
+        # malformed token is a 404, never a 500 and never a silent ignore.
+        response = self.client.get(self.base_url, {"asics": "not-a-uuid"})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_too_many_asics_is_400_unauthenticated(self):
+        token = str(self.create_organization(org_type="govt").external_id)
+        response = self.client.get(self.base_url, {"asics": ",".join([token] * 101)})
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
 
 class TestFacilityAsicFilter(CareAPITestBase):
     """``?asics=`` multi-select scope over the ``facility`` list endpoint.
@@ -651,8 +706,33 @@ class TestFacilityAsicFilter(CareAPITestBase):
         self.assertEqual(response.data["count"], 3)
 
     def test_asic_and_organization_combine(self):
-        # The state is an ancestor of both ASICs, so adding it as the scope
-        # keeps the full union.
+        # Asserted as the NARROWING case on purpose: the state is an ancestor
+        # of both ASICs, so the union the widened scope allows is exactly the
+        # 6 facilities ``organization=state`` already returns. Asserting the
+        # union would pass with ``asics`` reduced to a no-op; asserting that a
+        # single ASIC drops the sibling's facilities does not.
+        response = self.client.get(
+            self.base_url,
+            {
+                "organization": str(self.state.external_id),
+                "asics": str(self.asic_a.external_id),
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 3)
+        self.assertEqual(
+            sorted(self._result_ids(response)),
+            sorted(
+                [
+                    str(self.facility_a1.external_id),
+                    str(self.facility_a2.external_id),
+                    str(self.facility_child.external_id),
+                ]
+            ),
+        )
+
+        # The union case is still worth pinning: the scope may widen to the
+        # state, but ``asics`` must not leak the outside subtree into it.
         response = self.client.get(
             self.base_url,
             {
@@ -729,6 +809,24 @@ class TestFacilityAsicFilter(CareAPITestBase):
             {"asics": f"{self.asic_a.external_id},not-a-uuid"},
         )
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_too_many_asics_returns_400(self):
+        # The cap counts supplied tokens BEFORE dedup, so repeating one valid
+        # id cannot smuggle an oversized request past it.
+        oversized = ",".join([str(self.asic_a.external_id)] * 101)
+        response = self.client.get(self.base_url, {"asics": oversized})
+        # The documented limit is 100 tokens; over it is a handled 400 client
+        # error, never a 500 and not a 404. The body is CARE's rendered error
+        # payload, which mentions the cap it just enforced.
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("at most 100", str(response.data))
+
+    def test_asics_token_limit_boundary_is_inclusive(self):
+        exact = ",".join([str(self.asic_a.external_id)] * 100)
+        response = self.client.get(self.base_url, {"asics": exact})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # Dedup happens after the cap check, so this is still one subtree.
+        self.assertEqual(response.data["count"], 3)
 
     def test_filter_options_honours_asics(self):
         scoped = self.client.get(
@@ -942,6 +1040,33 @@ class TestAllFacilityFilterOptions(CareAPITestBase):
         self.assertEqual(response.data["facility_types"], [920])
         self.assertEqual(response.data["classifications"], [2])
         self.assertEqual(response.data["features"], [6])
+
+    def test_asics_param_scopes_public_options(self):
+        self._facility("Here", facility_type=900, classification=1, features=[1])
+        self._facility(
+            "Elsewhere",
+            organization=self.other_organization,
+            facility_type=920,
+            classification=2,
+            features=[6],
+        )
+
+        response = self.client.get(
+            self.url, {"asics": str(self.other_organization.external_id)}
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["facility_types"], [920])
+        self.assertEqual(response.data["classifications"], [2])
+        self.assertEqual(response.data["features"], [6])
+
+    def test_too_many_asics_is_400_not_500(self):
+        # ``filter_options`` calls the helper directly instead of going
+        # through the filterset, so the cap has to be a handled 400 here too.
+        token = str(self.organization.external_id)
+        response = self.client.get(self.url, {"asics": ",".join([token] * 101)})
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_empty_scope_returns_empty_lists(self):
         empty_organization = self.create_organization(org_type="govt")
