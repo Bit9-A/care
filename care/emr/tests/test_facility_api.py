@@ -532,6 +532,226 @@ class TestAllFacilityViewSet(CareAPITestBase):
         self.assertNotIn(str(self.private_facility.external_id), ids)
 
 
+class TestFacilityAsicFilter(CareAPITestBase):
+    """``?asics=`` multi-select scope over the ``facility`` list endpoint.
+
+    Hierarchy built with the inherited helpers only: ``Organization.save()``
+    populates ``parent_cache`` and ``Facility.sync_cache()`` runs on every
+    save, so no manual cache calls are needed. Assertions are on ids, never
+    on organization names.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.superuser = self.create_super_user()
+        self.client.force_authenticate(user=self.superuser)
+        self.base_url = reverse("facility-list")
+        self.options_url = reverse("facility-filter-options")
+
+        self.country = self.create_organization(org_type="govt")
+        self.state = self.create_organization(org_type="govt", parent=self.country)
+        self.asic_a = self.create_organization(org_type="govt", parent=self.state)
+        self.asic_b = self.create_organization(org_type="govt", parent=self.state)
+        self.asic_a_child = self.create_organization(
+            org_type="govt", parent=self.asic_a
+        )
+        self.outside = self.create_organization(org_type="govt")
+
+        # Two facilities under ASIC A, three under ASIC B, one under a
+        # grandchild organization of A, and one outside the state subtree.
+        # Filter values are explicit everywhere: baker would otherwise random
+        # facility_type/classification/features and break the options test.
+        self.facility_a1 = self._facility(
+            "A One", self.asic_a, facility_type=900, classification=2, features=[1]
+        )
+        self.facility_a2 = self._facility(
+            "A Two", self.asic_a, facility_type=900, classification=2, features=[3]
+        )
+        self.facility_b1 = self._facility(
+            "B One", self.asic_b, facility_type=920, classification=1, features=[2]
+        )
+        self.facility_b2 = self._facility(
+            "B Two", self.asic_b, facility_type=920, classification=1, features=[2]
+        )
+        self.facility_b3 = self._facility(
+            "B Three", self.asic_b, facility_type=920, classification=1, features=[2]
+        )
+        self.facility_child = self._facility(
+            "A Subtree",
+            self.asic_a_child,
+            facility_type=910,
+            classification=4,
+            features=[4],
+        )
+        self.facility_outside = self._facility(
+            "Outside", self.outside, facility_type=3, classification=3, features=[5]
+        )
+
+    def _facility(self, name, organization, **kwargs):
+        return self.create_facility(
+            user=self.superuser,
+            name=name,
+            geo_organization=organization,
+            is_public=True,
+            **kwargs,
+        )
+
+    def _result_ids(self, response):
+        return [r["id"] for r in response.data["results"]]
+
+    def test_filter_by_single_asic(self):
+        response = self.client.get(
+            self.base_url, {"asics": str(self.asic_b.external_id)}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            sorted(self._result_ids(response)),
+            sorted(
+                [
+                    str(self.facility_b1.external_id),
+                    str(self.facility_b2.external_id),
+                    str(self.facility_b3.external_id),
+                ]
+            ),
+        )
+        self.assertEqual(response.data["count"], 3)
+
+    def test_filter_by_multiple_asics_is_union(self):
+        response = self.client.get(
+            self.base_url,
+            {"asics": f"{self.asic_a.external_id},{self.asic_b.external_id}"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        # Union arithmetic: 3 (A + its subtree) + 3 (B), no duplicated rows.
+        self.assertEqual(response.data["count"], 6)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(
+            sorted(ids),
+            sorted(
+                [
+                    str(self.facility_a1.external_id),
+                    str(self.facility_a2.external_id),
+                    str(self.facility_child.external_id),
+                    str(self.facility_b1.external_id),
+                    str(self.facility_b2.external_id),
+                    str(self.facility_b3.external_id),
+                ]
+            ),
+        )
+        self.assertNotIn(str(self.facility_outside.external_id), ids)
+
+    def test_asic_filter_includes_subtree(self):
+        response = self.client.get(
+            self.base_url, {"asics": str(self.asic_a.external_id)}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        # The grandchild organization's facility matches its ancestor ASIC.
+        self.assertIn(str(self.facility_child.external_id), self._result_ids(response))
+        self.assertEqual(response.data["count"], 3)
+
+    def test_asic_and_organization_combine(self):
+        # The state is an ancestor of both ASICs, so adding it as the scope
+        # keeps the full union.
+        response = self.client.get(
+            self.base_url,
+            {
+                "organization": str(self.state.external_id),
+                "asics": f"{self.asic_a.external_id},{self.asic_b.external_id}",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 6)
+        self.assertEqual(
+            sorted(self._result_ids(response)),
+            sorted(
+                [
+                    str(self.facility_a1.external_id),
+                    str(self.facility_a2.external_id),
+                    str(self.facility_child.external_id),
+                    str(self.facility_b1.external_id),
+                    str(self.facility_b2.external_id),
+                    str(self.facility_b3.external_id),
+                ]
+            ),
+        )
+
+    def test_asic_siblings_under_wrong_organization_is_empty(self):
+        # The design trap: a facility of B carries B (and the state) in its
+        # cache, never sibling A, so scoping to A and selecting B is an empty
+        # AND. This pins the frontend rule of deriving the organization to
+        # the ASIC parent instead of the route org.
+        response = self.client.get(
+            self.base_url,
+            {
+                "organization": str(self.asic_a.external_id),
+                "asics": str(self.asic_b.external_id),
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 0)
+        self.assertEqual(self._result_ids(response), [])
+
+    def test_empty_asics_is_noop(self):
+        response = self.client.get(self.base_url, {"asics": ""})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 7)
+        self.assertEqual(
+            sorted(self._result_ids(response)),
+            sorted(
+                str(facility.external_id)
+                for facility in [
+                    self.facility_a1,
+                    self.facility_a2,
+                    self.facility_b1,
+                    self.facility_b2,
+                    self.facility_b3,
+                    self.facility_child,
+                    self.facility_outside,
+                ]
+            ),
+        )
+
+    def test_unknown_asic_returns_404(self):
+        response = self.client.get(
+            self.base_url, {"asics": "3f8b7c1e-0000-4000-8000-000000000000"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_malformed_asic_returns_404(self):
+        response = self.client.get(self.base_url, {"asics": "not-a-uuid"})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+        # A good token next to a malformed one must not silently drop the
+        # bad one and widen the scope.
+        response = self.client.get(
+            self.base_url,
+            {"asics": f"{self.asic_a.external_id},not-a-uuid"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_filter_options_honours_asics(self):
+        scoped = self.client.get(
+            self.options_url,
+            {
+                "organization": str(self.state.external_id),
+                "asics": str(self.asic_b.external_id),
+            },
+        )
+        self.assertEqual(scoped.status_code, status.HTTP_200_OK)
+        self.assertEqual(scoped.data["facility_types"], [920])
+        self.assertEqual(scoped.data["classifications"], [1])
+        self.assertEqual(scoped.data["features"], [2])
+
+        unscoped = self.client.get(
+            self.options_url, {"organization": str(self.state.external_id)}
+        )
+        self.assertEqual(unscoped.status_code, status.HTTP_200_OK)
+        self.assertEqual(unscoped.data["facility_types"], [900, 910, 920])
+        self.assertEqual(unscoped.data["classifications"], [1, 2, 4])
+        self.assertEqual(unscoped.data["features"], [1, 2, 3, 4])
+
+
 class TestFacilityFilterOptions(CareAPITestBase):
     def setUp(self):
         super().setUp()

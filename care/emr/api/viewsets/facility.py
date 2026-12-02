@@ -3,7 +3,7 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef, Q
-from django.http import HttpResponse
+from django.http import Http404, HttpResponse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
 from django_filters import CharFilter, Filter, FilterSet, NumberFilter
@@ -86,23 +86,75 @@ class FacilityImageUploadSerializer(serializers.ModelSerializer):
         return facility
 
 
+def filter_facilities_by_organizations(queryset, organization_external_ids):
+    """Narrow ``queryset`` to facilities in any of the given organization subtrees.
+
+    ``geo_organization_cache`` holds the full ancestor chain of each
+    facility's organization, so a single ``overlap`` lookup against every
+    resolved id is the union (OR) of the subtrees, with no duplicated rows.
+    One read resolves all ids. Per-id contract matches
+    ``filter_facilities_by_organization``: empty tokens are ignored, an
+    unknown or malformed ``external_id`` is a 404 (never a silently wider
+    scope).
+    """
+    external_ids: set[UUID] = set()
+    for value in organization_external_ids:
+        if not value:
+            continue
+        if isinstance(value, UUID):
+            external_ids.add(value)
+            continue
+        try:
+            external_ids.add(UUID(str(value)))
+        except ValueError:
+            raise Http404("No Organization matches the given query.") from None
+    if not external_ids:
+        return queryset
+    organization_ids = list(
+        Organization.objects.filter(external_id__in=external_ids).values_list(
+            "id", flat=True
+        )
+    )
+    if len(organization_ids) != len(external_ids):
+        raise Http404("No Organization matches the given query.")
+    return queryset.filter(geo_organization_cache__overlap=organization_ids)
+
+
 def filter_facilities_by_organization(queryset, organization_external_id):
     """Narrow ``queryset`` to facilities belonging to an organization subtree.
 
     Shared by ``GeoOrganizationFilter`` and the ``filter_options`` actions so
     both answer the same way: an empty value is a no-op, an unknown or
     malformed ``external_id`` is a 404 (never a silently wider scope), and a
-    known one filters on ``geo_organization_cache`` overlap.
+    known one filters on ``geo_organization_cache`` overlap. Delegates to
+    ``filter_facilities_by_organizations`` so the single- and multi-value
+    paths cannot drift apart.
     """
     if not organization_external_id:
         return queryset
-    organization = get_object_or_404(Organization, external_id=organization_external_id)
-    return queryset.filter(geo_organization_cache__overlap=[organization.id])
+    return filter_facilities_by_organizations(queryset, [organization_external_id])
 
 
 class GeoOrganizationFilter(filters.UUIDFilter):
     def filter(self, qs, value):
         return filter_facilities_by_organization(qs, value)
+
+
+class GeoOrganizationsFilter(Filter):
+    """Facilities in any of a comma-separated set of organization subtrees.
+
+    A plain ``Filter`` and not ``UUIDFilter``: the incoming value is one
+    comma-separated string, which a UUID form field would reject before
+    ``filter`` runs. The ``asics`` scope follows the ``organization``
+    contract, not the forgiving multi-select ones: unknown or malformed
+    tokens are a 404 (never a silently wider scope), an empty value is a
+    no-op.
+    """
+
+    def filter(self, qs, value):
+        if not value:
+            return qs
+        return filter_facilities_by_organizations(qs, value.split(","))
 
 
 class IntegerMultiSelectFilter(MultiSelectFilter):
@@ -204,6 +256,7 @@ class FacilityFilters(filters.FilterSet):
     features = ArrayContainsFilter(field_name="features")
     specialties = SpecialtyFilter()
     organization = GeoOrganizationFilter()
+    asics = GeoOrganizationsFilter()
     phone_number = CharFilter(field_name="phone_number", lookup_expr="iexact")
     open_now = OpenNowFilter()
     open_days = OpenDaysFilter()
@@ -274,7 +327,17 @@ class FacilityFilterOptionsMixin:
                 location=OpenApiParameter.QUERY,
                 required=False,
                 description="Organization external_id to scope the options to.",
-            )
+            ),
+            OpenApiParameter(
+                name="asics",
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description=(
+                    "Comma-separated organization external_ids; keeps only "
+                    "facilities under any of those subtrees."
+                ),
+            ),
         ],
         responses={200: FacilityFilterOptionsSerializer},
     )
@@ -282,14 +345,18 @@ class FacilityFilterOptionsMixin:
     def filter_options(self, request, *args, **kwargs):
         """Filter values that exist in the current scope.
 
-        The payload describes the whole scope, so only ``organization`` is
-        honoured: every other query param is ignored on purpose and the options
-        are computed from ``get_queryset()`` (visibility rules included), never
-        from ``filter_queryset()``. An unknown or malformed ``organization`` is
-        a 404, matching ``GeoOrganizationFilter``.
+        The payload describes the whole scope, so only ``organization`` and
+        ``asics`` are honoured: every other query param is ignored on purpose
+        and the options are computed from ``get_queryset()`` (visibility rules
+        included), never from ``filter_queryset()``. An unknown or malformed
+        organization in either param is a 404, matching
+        ``GeoOrganizationFilter`` and ``GeoOrganizationsFilter``.
         """
         queryset = filter_facilities_by_organization(
             self.get_queryset(), request.query_params.get("organization")
+        )
+        queryset = filter_facilities_by_organizations(
+            queryset, (request.query_params.get("asics") or "").split(",")
         )
         return Response(build_facility_filter_options(queryset))
 
