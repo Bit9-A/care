@@ -1,6 +1,7 @@
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
+from care.emr.resources.facility.spec import FacilityWorkingHoursSpec
 from care.facility.models import FacilityWorkingHours
 from care.utils.tests.base import CareAPITestBase
 
@@ -49,6 +50,45 @@ class TestFacilityWorkingHoursModel(CareAPITestBase):
                 open_time="18:00",
                 close_time="08:00",
             )
+
+    def test_rejects_overlapping_second_range(self):
+        # La segunda jornada no puede empezar antes de que termine la primera:
+        # lo impone el CHECK ``open_time_2 >= close_time``.
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            FacilityWorkingHours.objects.create(
+                facility=self.facility,
+                day_of_week=0,
+                open_time="08:00",
+                close_time="12:00",
+                open_time_2="11:00",
+                close_time_2="16:00",
+            )
+
+    def test_allows_second_range_touching_first(self):
+        # El límite exacto (12:00 == close_time) lo aceptan la base y el spec.
+        FacilityWorkingHours.objects.create(
+            facility=self.facility,
+            day_of_week=0,
+            open_time="08:00",
+            close_time="12:00",
+            open_time_2="12:00",
+            close_time_2="16:00",
+        )
+        self.assertEqual(
+            self.facility.working_hours.filter(open_time_2="12:00").count(), 1
+        )
+
+        spec = FacilityWorkingHoursSpec.model_validate(
+            {
+                "day_of_week": 0,
+                "open_time": "08:00",
+                "close_time": "12:00",
+                "open_time_2": "12:00",
+                "close_time_2": "16:00",
+            }
+        )
+        self.assertEqual(spec.open_time_2.strftime("%H:%M"), "12:00")
+        self.assertEqual(spec.close_time_2.strftime("%H:%M"), "16:00")
 
     def test_clean_mirrors_constraints(self):
         invalid_rows = [

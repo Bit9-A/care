@@ -132,6 +132,8 @@ def _serialize_working_hours(facility) -> list[dict]:
             "is_24_hours": row.is_24_hours,
             "open_time": _format_time(row.open_time),
             "close_time": _format_time(row.close_time),
+            "open_time_2": _format_time(row.open_time_2),
+            "close_time_2": _format_time(row.close_time_2),
         }
         for row in facility.working_hours.all()
     ]
@@ -143,13 +145,21 @@ class FacilityWorkingHoursSpec(BaseModel):
     is_24_hours: bool = False
     open_time: time | None = None
     close_time: time | None = None
+    # Optional second range of a split shift ("jornada partida").
+    open_time_2: time | None = None
+    close_time_2: time | None = None
 
     @model_validator(mode="after")
     def validate_schedule(self):
         if self.is_closed and self.is_24_hours:
             raise ValueError("A day cannot be both closed and open 24 hours")
         if self.is_closed or self.is_24_hours:
-            if self.open_time is not None or self.close_time is not None:
+            if (
+                self.open_time is not None
+                or self.close_time is not None
+                or self.open_time_2 is not None
+                or self.close_time_2 is not None
+            ):
                 raise ValueError(
                     "Closed or 24 hour days cannot have opening and closing times"
                 )
@@ -158,9 +168,20 @@ class FacilityWorkingHoursSpec(BaseModel):
             raise ValueError("Opening and closing times are required for open days")
         if self.open_time >= self.close_time:
             raise ValueError("Closing time must be after opening time")
+        if (self.open_time_2 is None) != (self.close_time_2 is None):
+            raise ValueError("Both times of the second range are required")
+        if self.open_time_2 is not None:
+            if self.open_time_2 >= self.close_time_2:
+                raise ValueError(
+                    "Second range closing time must be after its opening time"
+                )
+            if self.open_time_2 < self.close_time:
+                raise ValueError(
+                    "The second range cannot start before the first one ends"
+                )
         return self
 
-    @field_serializer("open_time", "close_time")
+    @field_serializer("open_time", "close_time", "open_time_2", "close_time_2")
     def serialize_time(self, value: time | None) -> str | None:
         return _format_time(value)
 
@@ -171,6 +192,8 @@ class FacilityWorkingHoursSpec(BaseModel):
             "is_24_hours": self.is_24_hours,
             "open_time": self.open_time,
             "close_time": self.close_time,
+            "open_time_2": self.open_time_2,
+            "close_time_2": self.close_time_2,
         }
 
 

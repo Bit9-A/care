@@ -243,6 +243,13 @@ class OpenNowFilter(filters.BooleanFilter):
                     # ``open_time <= now < close_time`` comparison is enough.
                     Q(is_24_hours=True)
                     | Q(open_time__lte=now.time(), close_time__gt=now.time())
+                    # Split shifts: the facility is also open inside its second
+                    # range. NULL times make this lookup False, so rows without
+                    # a second range are unaffected.
+                    | Q(
+                        open_time_2__lte=now.time(),
+                        close_time_2__gt=now.time(),
+                    )
                 )
             )
         )
