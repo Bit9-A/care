@@ -5,34 +5,84 @@ Registra cada establecimiento del listado oficial como un ``Facility`` cuyo
 organizaciones ``govt`` bajo Táchira (ver ``tachira_asics.py``); este script los
 reutiliza y, si falta alguno, lo crea antes de cargar las instituciones.
 
-Fuente: presentación "Distribución ASIC Estado Táchira con parroquias"
-(láminas 6 a 30, dirección estadal de salud, datos ~2017-2018). Los nombres se
-transcriben tal como aparecen en la fuente, incluidos sus errores de escritura;
-no deben usarse para contacto ni verificación oficial.
+Los ``consultorios`` (Consultorio Popular — CPT, tipo 804) se cargan desde
+``tachira_directorio_2026.py``: "Directorio Actualizado Febrero 2026" del MPPS,
+con nombre, clasificación, dirección, correo, teléfono, estado y horario de cada
+establecimiento.
 
-Los hospitales cuyo tipo la fuente no indica se guardan con
-``classification=None`` ("sin dato"), por eso la creación usa el ORM en lugar
-de la API: el contrato de creación exige un Tipo I-IV para hospitales y CPT.
+El resto de las secciones (hospitales, CDI, SRI, COP, ópticas, clínicas y CAT)
+sigue viniendo de la presentación "Distribución ASIC Estado Táchira con
+parroquias" (láminas 6 a 30, dirección estadal de salud, datos ~2017-2018): son
+infraestructuras que el directorio de consultorios no cubre.
+
+El cargador es idempotente: la identidad es ``(nombre normalizado,
+geo_organization, facility_type)``. El nombre se compara normalizado (sin
+tildes, en mayúsculas y sin puntuación) porque el directorio escribe
+``EL OSO``/``NARANJALES`` y los registros heredados ``El Oso``/``Naranjales``:
+comparar las cadenas tal cual crea un duplicado por cada nombre. El ``alias``
+curado se usa primero. El tipo forma parte de la identidad a propósito: hay
+nombres repetidos en el estado con otra tipología (el CDI "Queniquea", el SRI
+"Michelena", los COP "San Félix", "Las Flores" y "Los Chinatos"), y esos
+registros no deben sobrescribirse con el consultorio homónimo.
+
+Cuando la normalización encuentra varios candidatos, el canónico es el más
+antiguo (la fila heredada, la que conserva la ortografía original) y los
+duplicados que creó una ejecución anterior de este seed se marcan como
+borrados, salvo que tengan datos asociados: en ese caso se reportan como
+conflicto y no se tocan. Las filas heredadas nunca se borran.
+
+Nunca se borra ni se desactiva un establecimiento ausente del directorio: los
+consultorios heredados de la fuente anterior se conservan como están y sólo la
+columna ACTIVO/INACTIVO del directorio decide el ``is_active`` de sus filas.
+Los nombres existentes tampoco se reescriben; las filas nuevas se crean con la
+ortografía del directorio.
+
+Los horarios se guardan con la convención documentada del directorio: los
+rangos aplican de lunes a viernes (0-4) porque la planilla no indica días, y
+"24 HORAS" se marca como ``is_24_hours`` los 7 días. Los horarios que la
+planilla no estructura ('texto') y los inactivos ('cerrado') no generan filas:
+el texto original se conserva en ``extensions``.
 
 Uso:
     python manage.py load_fixtures --path care/fixtures/scripts/tachira_instituciones.py
 """
 
+import unicodedata
+from collections import defaultdict
+from datetime import time
+
+from django.core.exceptions import ObjectDoesNotExist
+
 from care.emr.models.organization import Organization
-from care.facility.models import Facility
+from care.facility.models import Facility, FacilityWorkingHours
 from care.facility.models.facility import (
     CLASSIFIED_FACILITY_TYPES,
+    FACILITY_CLASSIFICATION_ID_BY_LABEL,
     REVERSE_REVERSE_FACILITY_TYPES,
 )
 from care.fixtures.context import care_fixture_context
 from care.fixtures.scripts.tachira_asics import ASICS, ensure_govt_chain
+from care.fixtures.scripts.tachira_directorio_2026 import DIRECTORIO
 
 GOVT = "govt"
+
+CPT_TYPE = "Consultorio Popular (CPT)"
+
+#: Clave de ``Facility.extensions`` que marca las filas que administra el
+#: directorio; la ausencia de la clave identifica un registro heredado.
+DIRECTORY_KEY = "directorio_2026"
+
+#: ``FacilityClassification`` sólo admite Tipo I-IV.
+FACILITY_CLASSIFICATION_IDS = frozenset(FACILITY_CLASSIFICATION_ID_BY_LABEL.values())
+
+#: Relaciones que no impiden consolidar un duplicado: los horarios los
+#: administra este seed y la organización interna se crea automáticamente para
+#: todo establecimiento en ``Facility.save``.
+IGNORED_DEPENDENCY_MODELS = frozenset({"FacilityWorkingHours", "FacilityOrganization"})
 
 # Clave de sección -> etiqueta exacta de FACILITY_TYPES.
 SECTION_TYPES = {
     "hospitales": "Hospital",
-    "consultorios": "Consultorio Popular (CPT)",
     "cdi": "Centro de Diagnóstico Integral (CDI)",
     "sri": "Sala de Rehabilitación Integral (SRI)",
     "cop": "Consultorio Odontológico Popular (COP)",
@@ -42,16 +92,32 @@ SECTION_TYPES = {
 }
 
 # Secciones cuyos registros llevan clasificación por complejidad (Tipo 1-4).
-CLASSIFIED_SECTIONS = frozenset({"hospitales", "consultorios"})
+CLASSIFIED_SECTIONS = frozenset({"hospitales"})
 
 SOURCE_NOTE = (
     "Fuente: distribución ASIC del estado Táchira (MPPS, datos ~2017-2018). "
     "Nombres transcritos de la fuente."
 )
 
+# Nota de fuente de los consultorios, que ya no vienen de la presentación.
+DIRECTORY_SOURCE_NOTE = "Fuente: Directorio Actualizado Febrero 2026 (MPPS)."
+
+# El directorio no indica días salvo 13 filas "LUNES A VIERNES": el rango se
+# aplica de lunes a viernes y sábado/domingo se registran explícitamente como
+# cerrados. La API exige los 7 días y el formulario siempre envía 7, así el seed
+# y la UI representan la misma semana.
+WEEKDAY_DAYS = range(5)
+WEEKEND_DAYS = range(5, 7)
+WEEK_DAYS = range(7)
+
+# "24:00" cierra el día y no es representable como ``time``; se guarda el
+# último minuto del día para no inventar un rango nocturno.
+END_OF_DAY = time(23, 59)
+
 # ASIC (nombre tal como se sembró) -> secciones de instituciones.
-# En "hospitales" y "consultorios" cada entrada es (nombre, tipo | None).
+# En "hospitales" cada entrada es (nombre, tipo | None).
 # En el resto, cada entrada es solo el nombre.
+# Los consultorios (CPT) ya no viven acá: ver ``tachira_directorio_2026``.
 INSTITUTIONS = {
     "ASIC Hugo Murzi": {
         "hospitales": [
@@ -59,49 +125,17 @@ INSTITUTIONS = {
             ("Capitán Dr. Guillermo Hernández Jacobsen", None),
             ("Dr. Patrocinio Peñuela Ruiz", None),
         ],
-        "consultorios": [
-            ("Santa Teresa", 1),
-            ("La Popita", 1),
-            ("Cenacadet 1", 1),
-            ("Las Mercedes", 1),
-            ("EB Antonio Silva", 2),
-            ("UBV", 2),
-            ("Alberto Adriani", 3),
-            ("UNEFA", 3),
-            ("Niño Simón", 3),
-        ],
         "cdi": ["Antituberculoso"],
         "sri": ["Antituberculoso"],
         "cop": ["IDT", "Villa Olímpica", "Los Kioscos"],
         "optica": ["Antituberculoso"],
     },
     "ASIC Antonio Rómulo Costa": {
-        "consultorios": [
-            ("Santa Clara", 1),
-            ("Las Mesas", 2),
-            ("José Gregorio Hernández", 2),
-            ("Corazón de Jesús", 2),
-            ("Potrerito", 2),
-            ("Palmarito", 2),
-            ("Guaina", 2),
-            ("Base de Misiones Darío Vivas", 2),
-            ("Seboruco", 3),
-        ],
         "cdi": ["Las Mesas"],
         "sri": ["Las Mesas"],
         "cop": ["Las Mesas", "Seboruco"],
     },
     "ASIC Andrés Bello": {
-        "consultorios": [
-            ("Llano La Cruz", 2),
-            ("La García", 2),
-            ("Las Guamas", 2),
-            ("El Fical", 2),
-            ("Manuel Felipe Rugeles", 2),
-            ("Mesa de Aura", 2),
-            ("La Medicatura", 2),
-            ("Pan de Azúcar", 2),
-        ],
         "cdi": ["Cordero"],
         "sri": ["Cordero"],
         "cop": ["Cordero"],
@@ -109,17 +143,6 @@ INSTITUTIONS = {
     "ASIC Ayacucho": {
         "hospitales": [
             ("Dr. Ernesto Segundo Paolini", None),
-        ],
-        "consultorios": [
-            ("El Caliche", 1),
-            ("El Topón", 2),
-            ("9 de Diciembre", 3),
-            ("Cristóbal Colón", 3),
-            ("Lucateval", 3),
-            ("Jesús de Nazareth", 3),
-            ("Che Guevara", 3),
-            ("La Trinidad", 3),
-            ("Araguaney", 3),
         ],
         "cdi": ["Colón"],
         "sri": ["Colón"],
@@ -137,35 +160,6 @@ INSTITUTIONS = {
         "hospitales": [
             ("Dr. Samuel Darío Maldonado", None),
         ],
-        "consultorios": [
-            ("Buena Vista", 1),
-            ("El Recreo", 1),
-            ("Alto Grande", 1),
-            ("Peracal", 1),
-            ("Las Adjuntas", 2),
-            ("Palotal P/A", 2),
-            ("Llano Jorge", 2),
-            ("Bolivariana Rosa Inés", 2),
-            ("José A. Páez", 2),
-            ("La Popa", 2),
-            ("Miranda", 2),
-            ("Ruiz Pineda", 2),
-            ("Lagunitas", 2),
-            ("5 de Julio", 2),
-            ("Tres Esquinas", 2),
-            ("Pinto Salinas A y II", 2),
-            ("Ezequiel Zamora I y II", 2),
-            ("Corazón de mi Patria", 2),
-            ("Libertadores de América", 2),
-            ("Ocumare", 2),
-            ("Cristo Rey", 2),
-            ("A. Ricaurte", 2),
-            ("Garrochal", 2),
-            ("JJ Mora", 2),
-            ("La Mulera", 2),
-            ("Las Dantas", 2),
-            ("El Palotal", 3),
-        ],
         "cdi": ["San Antonio"],
         "sri": ["San Antonio"],
         "cop": ["San Antonio", "Palotal"],
@@ -174,26 +168,6 @@ INSTITUTIONS = {
     "ASIC Cárdenas": {
         "hospitales": [
             ("Hospital General de Táriba", None),
-        ],
-        "consultorios": [
-            ("Cuchilla del Carmen", 1),
-            ("Las Margaritas", 2),
-            ("El Diamante", 2),
-            ("Mercado Mayorista", 2),
-            ("Coconito", 2),
-            ("El Junco", 2),
-            ("Zorca", 2),
-            ("La Florida", 2),
-            ("San Rafael", 2),
-            ("12 de Octubre", 2),
-            ("Tucape", 2),
-            ("Fundahosta", 2),
-            ("Llanitos", 2),
-            ("Hiranzo", 2),
-            ("Gallardín I", 2),
-            ("Gallardín II", 2),
-            ("Palo Gordo", 3),
-            ("Táriba", 3),
         ],
         "cdi": ["Táriba"],
         "sri": ["Táriba"],
@@ -209,50 +183,11 @@ INSTITUTIONS = {
         "optica": ["Tucape", "Cárdenas"],
     },
     "ASIC Córdoba": {
-        "consultorios": [
-            ("Puente Salón", 1),
-            ("La Laguna", 1),
-            ("Santa Fe", 1),
-            ("Veracruz", 2),
-            ("Santa Ana", 2),
-            ("Camping", 2),
-            ("San Joaquín", 2),
-            ("INAVI", 2),
-            ("Centenario", 2),
-            ("Dr. Anselmi Chávez", 3),
-        ],
         "cdi": ["Dr. Gerson Mancipe"],
         "sri": ["Dr. Gerson Mancipe"],
         "cop": ["Santa Ana I", "Santa Ana II"],
     },
     "ASIC José María Vargas": {
-        "consultorios": [
-            ("Barrio El Río", 2),
-            ("Riberas del Torbes", 2),
-            ("Villa Olímpica", 2),
-            ("El Paraíso", 2),
-            ("4F", 2),
-            ("Pasaje El Cambio", 2),
-            ("Las Margaritas", 2),
-            ("San Sebastián (23 de Enero)", 2),
-            ("Bustamante", 2),
-            ("Barrio Sucre", 2),
-            ("La Tinta", 2),
-            ("Santa Elena", 2),
-            ("Pericos", 2),
-            ("Monseñor Ramírez", 2),
-            ("La Fapet", 2),
-            ("Pozo Azul", 2),
-            ("Zorca Providencia", 2),
-            ("Lagunillas de Zorca", 2),
-            ("Zorca San Isidro", 2),
-            ("Zorca San Joaquín", 2),
-            ("Barrancas parte alta", 2),
-            ("Barrancas", 3),
-            ("El Centro", 3),
-            ("La Concordia", 3),
-            ("La Popa", 3),
-        ],
         "cat": ["Medarda Piñero"],
         "cdi": ["Cadela"],
         "sri": ["Villa Olímpica"],
@@ -262,24 +197,6 @@ INSTITUTIONS = {
     "ASIC Fernández Feo": {
         "hospitales": [
             ("El Piñal", None),
-        ],
-        "consultorios": [
-            ("Teteo", 1),
-            ("Caucaguita", 1),
-            ("Las Cocuizas", 1),
-            ("Chururu", 1),
-            ("La Isla", 1),
-            ("Colorada", 1),
-            ("La Valeria", 1),
-            ("Santo Domingo", 1),
-            ("Jabillos", 1),
-            ("El Jordán", 1),
-            ("El Crisol", 1),
-            ("Recta de Ayari", 1),
-            ("El Monero", 1),
-            ("El Pabellón", 2),
-            ("San Lorenzo", 2),
-            ("Naranjales", 3),
         ],
         "cdi": ["Fernández Feo"],
         "sri": ["Fernández Feo"],
@@ -293,44 +210,12 @@ INSTITUTIONS = {
         "optica": ["Fernández Feo"],
     },
     "ASIC García de Hevia": {
-        "consultorios": [
-            ("Kilómetro 96", 1),
-            ("La Carira", 1),
-            ("Boca de Grita", 2),
-            ("Orope", 2),
-            ("San José de las Palmas", 2),
-            ("Virgen de la Consolación", 2),
-            ("El Legado de Chávez", 2),
-            ("Manuel Reyes", 2),
-            ("Por aquí pasó Chávez", 2),
-            ("Che Guevara", 2),
-            ("Unión Socialista", 2),
-            ("Gral. Richard Torres", 2),
-            ("Dr. José María Vargas", 2),
-            ("La Fría", 3),
-        ],
         "cdi": ["La Fría"],
         "sri": ["La Fría"],
         "cop": ["La Fría I", "La Fría II", "Orope"],
         "optica": ["García de Hevia"],
     },
     "ASIC Guásimos": {
-        "consultorios": [
-            ("Pueblo Chiquito", 1),
-            ("Toiquito", 1),
-            ("Santa Filomena", 2),
-            ("La Victoria", 2),
-            ("Palmira I", 2),
-            ("Palmira II", 2),
-            ("Patiecitos", 2),
-            ("La Aduana", 2),
-            ("El Abejal", 2),
-            ("Toituna I", 2),
-            ("La Blanca", 2),
-            ("San Agatón", 2),
-            ("Caneyes", 2),
-            ("La Laguna", 2),
-        ],
         "cdi": ["Palmira"],
         "sri": ["Palmira"],
         "cop": ["Palmira", "Seminario de Palmira"],
@@ -339,22 +224,6 @@ INSTITUTIONS = {
         "hospitales": [
             ("Hospital Central", None),
             ("Hospital Oncológico", None),
-        ],
-        "consultorios": [
-            ("Caño Seco", 1),
-            ("Mundo Nuevo", 1),
-            ("La Palmita", 1),
-            ("Mesa Rica", 1),
-            ("La Ceiba", 1),
-            ("Barrio Alianza", 1),
-            ("Genaro Méndez", 1),
-            ("Barrio Sucre", 1),
-            ("La Guacara", 1),
-            ("Telares", 1),
-            ("Barrio Libertador", 1),
-            ("Barrio Bolívar", 1),
-            ("Barrio Sucre", 2),
-            ("La Concordia (Cadela)", 2),
         ],
         "cdi": ["Dr. Jacinto Convit"],
         "sri": ["CORE 1"],
@@ -367,24 +236,6 @@ INSTITUTIONS = {
         ],
     },
     "ASIC Independencia": {
-        "consultorios": [
-            ("Peribeca", 1),
-            ("La Laja", 1),
-            ("Bellavista", 1),
-            ("UNET", 1),
-            ("Pueblo Nuevo", 1),
-            ("Campo C", 1),
-            ("El Llanito", 1),
-            ("Cerro de la Laguna", 1),
-            ("El Valle", 1),
-            ("Tres Esquinas", 1),
-            ("Caternica", 1),
-            ("Santa Rita", 1),
-            ("Mata de Guadua", 1),
-            ("Páramo La Laja", 1),
-            ("El Paraíso", 1),
-            ("Capacho", 3),
-        ],
         "cdi": ["Independencia"],
         "sri": ["Independencia"],
         "cop": ["Independencia", "Peribeca", "El Valle", "Capacho"],
@@ -393,36 +244,6 @@ INSTITUTIONS = {
     "ASIC Jáuregui": {
         "hospitales": [
             ("Dr. Carlos Roa Moreno", None),
-        ],
-        "consultorios": [
-            ("Venegara Abajo", 1),
-            ("Venegara Arriba", 1),
-            ("San Isidro de la Vega", 1),
-            ("El Rosal", 1),
-            ("Los Páramos", 1),
-            ("Páramo el Verde", 1),
-            ("Morretón", 1),
-            ("Mesa del Palenque", 1),
-            ("Santo Domingo", 1),
-            ("Lagunitas", 1),
-            ("Osorio", 1),
-            ("Las Porqueras", 1),
-            ("Llano Largo", 1),
-            ("Pueblo Encima", 1),
-            ("El Molino", 2),
-            ("Simón Rodríguez", 2),
-            ("San Agustín", 2),
-            ("Santa Ana del Valle", 2),
-            ("Babuquena", 2),
-            ("Caricuena", 2),
-            ("El Terminal", 2),
-            ("Artes y Oficios", 2),
-            ("Quebrada San José", 2),
-            ("La Guanare", 2),
-            ("Venegara", 2),
-            ("Sabana Grande", 2),
-            ("Pueblo Hondo", 2),
-            ("El Cobre", 3),
         ],
         "cdi": ["La Grita"],
         "sri": ["La Grita"],
@@ -439,34 +260,6 @@ INSTITUTIONS = {
         "hospitales": [
             ("Pbro. Justo Pastor Arias", None),
         ],
-        "consultorios": [
-            ("La Plamita", 1),
-            ("Fiquero", 1),
-            ("La Sabana", 1),
-            ("Bicentenario", 1),
-            ("Cafetal", 2),
-            ("Rosal", 2),
-            ("Ruiz Pineda", 2),
-            ("La Victoria", 2),
-            ("El Poblado", 2),
-            ("San Diego", 2),
-            ("El Hoyito", 2),
-            ("Bolivia", 2),
-            ("Pórtico", 2),
-            ("Baritalia", 2),
-            ("El Guayabal", 2),
-            ("Villa Bahareque", 2),
-            ("Chicaro", 2),
-            ("La Vega", 2),
-            ("La Colina", 2),
-            ("El Pabellón", 2),
-            ("Cuqui", 2),
-            ("Alineadero", 2),
-            ("Buenos Aires", 2),
-            ("Bramón", 3),
-            ("Rubio", 3),
-            ("Delicias", 3),
-        ],
         "cdi": ["Rubio"],
         "sri": ["Rubio"],
         "cop": [
@@ -478,66 +271,16 @@ INSTITUTIONS = {
         "optica": ["Rubio"],
     },
     "ASIC Libertad": {
-        "consultorios": [
-            ("Cedralito", 1),
-            ("Santa Rita de Miraflores", 1),
-            ("Barro Amarillo", 2),
-            ("Palo Gordo", 2),
-            ("Los Cacaos", 2),
-            ("San Anita", 2),
-            ("Santa Cruz de la Victoria", 2),
-            ("Cipriano Castro", 2),
-            ("Casa de los Abuelos", 2),
-            ("Aldea Monagas", 2),
-            ("Hato de la Virgen", 2),
-        ],
         "cdi": ["Libertad"],
         "sri": ["Libertad"],
         "cop": ["Libertad", "Aldea Monagas"],
     },
     "ASIC Libertador": {
-        "consultorios": [
-            ("Campo Hermoso", 1),
-            ("Buena Vista", 1),
-            ("La Pita", 1),
-            ("La Tala", 1),
-            ("Km 22", 1),
-            ("Coloradas", 1),
-            ("Abejales", 1),
-            ("Los Bancos", 1),
-            ("La Pedrera", 2),
-            ("El Milagro", 2),
-            ("Campo Barinas", 2),
-            ("Puerto Nuevo", 2),
-            ("Abejales", 3),
-            ("San Joaquín de Navay", 3),
-        ],
         "cdi": ["Abejales"],
         "sri": ["Abejales"],
         "cop": ["Abejales I", "Abejales II", "San Joaquín de Navay"],
     },
     "ASIC Michelena": {
-        "consultorios": [
-            ("Los Loros", 1),
-            ("Llano Grande", 1),
-            ("La Montaña", 1),
-            ("La Cúspide", 1),
-            ("El Uvito", 2),
-            ("La Alcaldía", 2),
-            ("La Pradera", 2),
-            ("El Molino", 2),
-            ("Lobatera", 2),
-            ("La Curva", 2),
-            ("Boca de Monte", 2),
-            ("Volador", 2),
-            ("Potrero de las Casas", 2),
-            ("La Llanada", 2),
-            ("Cazadero", 2),
-            ("Las Minas", 2),
-            ("Michelena", 3),
-            ("Lobatera", 3),
-            ("Borota", 3),
-        ],
         "cdi": ["Michelena"],
         "sri": ["Michelena"],
         "cop": ["Michelena I", "Michelena II", "Lobatera", "Borota", "Las Minas"],
@@ -546,95 +289,28 @@ INSTITUTIONS = {
         "hospitales": [
             ("Coloncito", 1),
         ],
-        "consultorios": [
-            ("Caño Blanco", 1),
-            ("Las Palmas", 1),
-            ("23 de Enero", 1),
-            ("La Palmita", 2),
-            ("Caño Cucharón", 2),
-            ("La Prefectura", 2),
-            ("Barrio Bolívar", 2),
-            ("Casco Central", 2),
-            ("Mata de Guineo", 2),
-            ("El Tesoro", 2),
-            ("Umuquena", 3),
-        ],
         "cdi": ["Coloncito"],
         "sri": ["Coloncito"],
         "cop": ["Hospital I Coloncito", "Coloncito", "Umuquena", "La Palmita"],
         "optica": ["Coloncito"],
     },
     "ASIC Ureña": {
-        "consultorios": [
-            ("El Palmar", 1),
-            ("Integración", 2),
-            ("Base de Misiones", 2),
-            ("Cementerio", 2),
-            ("Las Flores", 2),
-            ("Gonzalo Castellanos", 2),
-            ("Bolivariano", 2),
-            ("El Palmar", 2),
-            ("Tienditas", 2),
-            ("La Mulata", 2),
-            ("La Rinconada", 2),
-            ("Ruiz Pineda", 2),
-            ("Bloques", 2),
-            ("Bonilla", 2),
-            ("El Palmar", 3),
-        ],
         "cdi": ["Ureña"],
         "sri": ["Ureña"],
         "cop": ["Ureña", "Tienditas"],
         "optica": ["Ureña"],
     },
     "ASIC Sabaneta": {
-        "consultorios": [
-            ("Cuesta El Trapiche I", 2),
-            ("Cuesta El Trapiche II", 2),
-            ("Sabaneta", 2),
-            ("El Bolivariano", 2),
-            ("Simón Bolívar", 2),
-            ("Sabana Larga", 2),
-            ("Amanecer (4 de Febrero)", 2),
-            ("La Hortiza", 2),
-            ("La Hortiza (Manuelita Sáenz)", 2),
-            ("Invicto de América", 2),
-            ("El Legado de Chávez", 2),
-        ],
         "cdi": ["Sabaneta"],
         "sri": ["Sabaneta"],
         "cop": ["Sabaneta"],
     },
     "ASIC Samuel Darío Maldonado": {
-        "consultorios": [
-            ("Bocono", 1),
-            ("Portachuelo", 1),
-            ("El Salado", 2),
-            ("Las Neblinas", 2),
-            ("Tendida Baja", 2),
-            ("Tendida Alta", 2),
-            ("Las Cocuizas", 2),
-            ("La Tendida", 3),
-            ("Hernández", 3),
-            ("San Simón", 3),
-        ],
         "cdi": ["Samuel Darío Maldonado"],
         "sri": ["Samuel Darío Maldonado"],
         "cop": ["Tendida I", "Tendida II", "Hernández", "San Simón"],
     },
     "ASIC Torbes": {
-        "consultorios": [
-            ("El Bote", 1),
-            ("Funda Común", 2),
-            ("Walter Márquez", 2),
-            ("Sector B", 2),
-            ("Fuerte Murachí", 2),
-            ("Palmar de La Copé", 2),
-            ("El Corozo", 2),
-            ("Agua Dulce", 2),
-            ("Rincón de la Vega", 2),
-            ("Palmar de La Copé", 3),
-        ],
         "cdi": ["San Josecito"],
         "sri": ["San Josecito"],
         "cop": [
@@ -646,25 +322,6 @@ INSTITUTIONS = {
         "optica": ["San Josecito"],
     },
     "ASIC Sucre": {
-        "consultorios": [
-            ("La Colorada", 1),
-            ("La Pérez", 1),
-            ("San Antonio del Bojal", 1),
-            ("Los Picachos", 1),
-            ("Mesa de San Antonio", 1),
-            ("La Polonia", 1),
-            ("Río Azul", 1),
-            ("Los Leones", 1),
-            ("Las Palmas", 1),
-            ("Mesa del Tigre", 1),
-            ("La Blanca", 1),
-            ("José Gregorio Hernández", 2),
-            ("Las Tres Marías", 2),
-            ("El Centro", 2),
-            ("Queniquea", 3),
-            ("San Pablo", 3),
-            ("San José de Bolívar", 3),
-        ],
         "cdi": ["Queniquea"],
         "sri": ["Queniquea"],
         "cop": ["San Pablo", "Queniquea I", "Queniquea II", "San José de Bolívar"],
@@ -672,22 +329,6 @@ INSTITUTIONS = {
     "ASIC Uribante": {
         "hospitales": [
             ("San Roque", 1),
-        ],
-        "consultorios": [
-            ("Los Mesones", 1),
-            ("Tenegas", 1),
-            ("Angelitos", 1),
-            ("Santa Marta", 1),
-            ("Las Abras", 1),
-            ("Plan de Rubio", 1),
-            ("San Miguel", 1),
-            ("San Pedro", 1),
-            ("San Francisco", 1),
-            ("Laguna del Socorro", 2),
-            ("Calle Nueva", 2),
-            ("Laguna de García", 2),
-            ("Corpoelec", 2),
-            ("Santa Rosa", 2),
         ],
         "cdi": ["Uribante"],
         "sri": ["Uribante"],
@@ -751,39 +392,380 @@ def create_institution(base, org, name, facility_type_label, tipo, municipio):
     return True
 
 
+def parse_time(value):
+    """Convierte "HH:MM" de la planilla; "24:00" es el final del día."""
+    if not value:
+        return None
+    if value == "24:00":
+        return END_OF_DAY
+    hours, minutes = (int(part) for part in value.split(":"))
+    return time(hours, minutes)
+
+
+def directory_working_hours(record):
+    """Filas de ``FacilityWorkingHours`` que dicta el horario del directorio."""
+    horario = record["horario"]
+    tipo = horario["tipo"]
+
+    if tipo == "24h":
+        return [
+            {
+                "day_of_week": day,
+                "is_closed": False,
+                "is_24_hours": True,
+                "open_time": None,
+                "close_time": None,
+                "open_time_2": None,
+                "close_time_2": None,
+            }
+            for day in WEEK_DAYS
+        ]
+
+    if tipo != "rango":
+        # 'texto' (horario no estructurado) y 'cerrado' (INACTIVO): sin filas.
+        # El texto original ya se conserva en ``extensions``.
+        return []
+
+    open_time, close_time = (parse_time(value) for value in horario["rango"])
+    second = horario.get("rango_2") or []
+    open_time_2, close_time_2 = (
+        (parse_time(second[0]), parse_time(second[1])) if second else (None, None)
+    )
+    open_rows = [
+        {
+            "day_of_week": day,
+            "is_closed": False,
+            "is_24_hours": False,
+            "open_time": open_time,
+            "close_time": close_time,
+            "open_time_2": open_time_2,
+            "close_time_2": close_time_2,
+        }
+        for day in WEEKDAY_DAYS
+    ]
+    # El fin de semana no viene en el directorio; se registra cerrado para que la
+    # semana quede completa y coincida con lo que envía el formulario.
+    closed_rows = [
+        {
+            "day_of_week": day,
+            "is_closed": True,
+            "is_24_hours": False,
+            "open_time": None,
+            "close_time": None,
+            "open_time_2": None,
+            "close_time_2": None,
+        }
+        for day in WEEKEND_DAYS
+    ]
+    return open_rows + closed_rows
+
+
+def directory_extensions(record):
+    """Datos del directorio que no tienen columna propia en ``Facility``."""
+    data = {
+        "nombre_directorio": record["directorio"],
+        "tipologia": record["tipo"],
+        "responsable": record["responsable"],
+        "cedula": record["cedula"],
+        "municipio": record["municipio"],
+        "parroquia": record["parroquia"],
+        "horario_texto": record["horario"].get("texto"),
+        "notas": record.get("notas"),
+    }
+    return {
+        DIRECTORY_KEY: {
+            key: value for key, value in data.items() if value not in (None, "", {}, [])
+        }
+    }
+
+
+def directory_facility_fields(org, record, warnings):
+    """Valores que el directorio impone al ``Facility`` del consultorio."""
+    classification = record["clasificacion"]
+    if classification not in FACILITY_CLASSIFICATION_IDS:
+        # Tipo V y otras tipologías de la planilla no existen en el catálogo:
+        # se guarda "sin clasificación" y la tipología cruda queda en extensions.
+        warnings.append(
+            f"{org.name}: '{record['nombre']}' tiene tipología '{record['tipo']}' "
+            f"({classification}) fuera de Tipo I-IV; se guarda sin clasificación"
+        )
+        classification = None
+    return {
+        # ``alias`` es el nombre con el que el consultorio ya existe en la base.
+        "name": record["alias"] or record["nombre"],
+        "description": (
+            f"Consultorio Popular (CPT) del {org.name}. {DIRECTORY_SOURCE_NOTE}"
+        ),
+        "facility_type": REVERSE_REVERSE_FACILITY_TYPES[CPT_TYPE],
+        "classification": classification,
+        "features": [],
+        "address": record["direccion"],
+        "email": record["email"],
+        "phone_number": record["telefono"],
+        "is_active": record["activo"],
+        "is_public": True,
+        "geo_organization": org,
+        "pincode": None,
+        "latitude": None,
+        "longitude": None,
+        "extensions": directory_extensions(record),
+    }
+
+
+def normalize_name(value):
+    """Clave de comparación de nombres: sin tildes, mayúsculas ni puntuación.
+
+    El directorio escribe los nombres en mayúsculas y sin tildes (``EL OSO``,
+    ``NARANJALES``) mientras que los registros heredados usan el formato de la
+    presentación anterior (``El Oso``, ``Naranjales``). Comparar las cadenas
+    tal cual crea un duplicado por cada nombre; esta clave los une.
+    """
+    decomposed = unicodedata.normalize("NFKD", value or "")
+    without_marks = "".join(
+        character for character in decomposed if not unicodedata.combining(character)
+    )
+    alphanumeric = "".join(
+        character if character.isalnum() else " " for character in without_marks.upper()
+    )
+    return " ".join(alphanumeric.split())
+
+
+def is_seed_row(facility):
+    """``True`` si la fila la escribió este seed, no la fuente anterior."""
+    return DIRECTORY_KEY in (facility.extensions or {})
+
+
+def dependent_records(facility):
+    """Registros que impiden consolidar ``facility`` como duplicado.
+
+    Recorre las relaciones reales del modelo: si el establecimiento ya tiene
+    encuentros, facturas, agendas, personal, etc., borrarlo perdería datos.
+    """
+    dependents = {}
+    # ``_meta`` es la API de introspección de Django: no hay equivalente público.
+    for relation in facility._meta.related_objects:  # noqa: SLF001
+        if relation.related_model.__name__ in IGNORED_DEPENDENCY_MODELS:
+            continue
+        try:
+            related = getattr(facility, relation.get_accessor_name())
+        except ObjectDoesNotExist:
+            continue
+        if relation.one_to_one:
+            dependents[relation.related_model._meta.label] = 1  # noqa: SLF001
+            continue
+        count = related.count()
+        if count:
+            dependents[relation.related_model._meta.label] = count  # noqa: SLF001
+    # La organización interna raíz se genera sola; cualquier otra sí es data.
+    extra_departments = facility.facilityorganization_set.filter(
+        system_generated=False
+    ).count()
+    if extra_departments:
+        dependents["FacilityOrganization (interna)"] = extra_departments
+    return dependents
+
+
+HOURS_FIELDS = (
+    "day_of_week",
+    "is_closed",
+    "is_24_hours",
+    "open_time",
+    "close_time",
+    "open_time_2",
+    "close_time_2",
+)
+
+
+def sync_working_hours(facility, rows):
+    """Deja los horarios del consultorio iguales a ``rows``.
+
+    Devuelve ``True`` sólo si hubo que reescribirlos, para que la segunda
+    ejecución del seed no duplique filas ni toque las que ya coinciden.
+    """
+    current = list(facility.working_hours.order_by("day_of_week").values(*HOURS_FIELDS))
+    expected = sorted(rows, key=lambda row: row["day_of_week"])
+    if current == expected:
+        return False
+
+    facility.working_hours.all().delete()
+    if expected:
+        FacilityWorkingHours.objects.bulk_create(
+            [FacilityWorkingHours(facility=facility, **row) for row in expected]
+        )
+    return True
+
+
+def group_cpt_facilities(organizations):
+    """Una sola consulta: ASIC -> nombre normalizado -> consultorios vigentes."""
+    index = defaultdict(lambda: defaultdict(list))
+    for facility in Facility.objects.filter(
+        facility_type=REVERSE_REVERSE_FACILITY_TYPES[CPT_TYPE],
+        geo_organization__in=list(organizations.values()),
+    ):
+        index[facility.geo_organization_id][normalize_name(facility.name)].append(
+            facility
+        )
+    return index
+
+
+def upsert_consultorio(base, org, record, candidates, counts, warnings):
+    """Crea o actualiza el consultorio del directorio dentro de ``org``.
+
+    La identidad es ``(nombre normalizado, geo_organization, facility_type)``:
+    el tipo forma parte de la clave para no pisar el CDI/SRI/COP homónimo y el
+    nombre se compara normalizado para no duplicar el registro heredado.
+
+    Si hay varios candidatos, el canónico es el más antiguo (la fila heredada)
+    y los duplicados que creó este seed se marcan como borrados. Las filas
+    heredadas nunca se borran: se reportan como advertencia.
+
+    Devuelve ``"created"``, ``"updated"`` o ``"unchanged"``.
+    """
+    fields = directory_facility_fields(org, record, warnings)
+    key = normalize_name(fields["name"])
+    matches = candidates.get(key) or []
+
+    if not matches:
+        facility = Facility(**fields, created_by=base.user)
+        facility.save()
+        sync_working_hours(facility, directory_working_hours(record))
+        candidates[key] = [facility]
+        return "created"
+
+    canonical = min(matches, key=lambda facility: (facility.created_date, facility.pk))
+    # El nombre no se reescribe: los registros heredados conservan su
+    # ortografía y los nuevos ya se crearon con la del directorio.
+    changes = {
+        field: value
+        for field, value in fields.items()
+        if field != "name" and getattr(canonical, field) != value
+    }
+    if changes:
+        for field, value in changes.items():
+            setattr(canonical, field, value)
+        canonical.save()
+    hours_changed = sync_working_hours(canonical, directory_working_hours(record))
+
+    kept = [canonical]
+    for duplicate in matches:
+        if duplicate.pk == canonical.pk:
+            continue
+        # Sólo se elimina lo que agregó este seed: una fila marcada por el
+        # directorio y posterior al canónico. Una fila heredada nunca se borra.
+        added_by_seed = is_seed_row(duplicate) and (
+            duplicate.created_date > canonical.created_date
+        )
+        if not added_by_seed:
+            # Duplicado anterior a este seed: se conserva y se avisa.
+            warnings.append(
+                f"{org.name}: '{duplicate.name}' (id {duplicate.pk}) duplica a "
+                f"'{canonical.name}' (id {canonical.pk}); se conserva por ser "
+                "registro heredado"
+            )
+            kept.append(duplicate)
+            continue
+        dependents = dependent_records(duplicate)
+        if dependents:
+            counts["conflicts"] += 1
+            warnings.append(
+                f"{org.name}: no se eliminó el duplicado '{duplicate.name}' "
+                f"(id {duplicate.pk}) de '{canonical.name}': tiene datos "
+                f"asociados {dependents}"
+            )
+            kept.append(duplicate)
+            continue
+        duplicate.delete()  # Soft delete: BaseModel.delete marca deleted=True.
+        counts["soft_deleted"] += 1
+
+    candidates[key] = kept
+    return "updated" if changes or hours_changed else "unchanged"
+
+
+def create_legacy_institutions(base, org, asic_name, descriptions, counts):
+    """Crea las secciones heredadas de la presentación anterior.
+
+    Hospitales, CDI, SRI, COP, ópticas, clínicas y CAT no vienen del directorio
+    de consultorios: siguen saliendo de ``INSTITUTIONS`` tal como antes.
+    """
+    municipio = descriptions[asic_name]
+    for section, entries in INSTITUTIONS.get(asic_name, {}).items():
+        facility_type_label = SECTION_TYPES[section]
+        for entry in entries:
+            if section in CLASSIFIED_SECTIONS:
+                name, tipo = entry
+            else:
+                name, tipo = entry, None
+            if create_institution(
+                base, org, name, facility_type_label, tipo, municipio
+            ):
+                counts["created"] += 1
+            else:
+                counts["unchanged"] += 1
+
+
 def load_tachira_institutions(base):
     organizations = ensure_asic_organizations(base)
     descriptions = dict(ASICS)
 
-    created = 0
-    skipped = 0
+    directory_by_asic = defaultdict(list)
+    for record in DIRECTORIO:
+        directory_by_asic[record["asic"]].append(record)
 
-    for asic_name, sections in INSTITUTIONS.items():
-        org = organizations[asic_name]
-        municipio = descriptions[asic_name]
-        asic_created = 0
+    candidates = group_cpt_facilities(organizations)
 
-        for section, entries in sections.items():
-            facility_type_label = SECTION_TYPES[section]
-            for entry in entries:
-                if section in CLASSIFIED_SECTIONS:
-                    name, tipo = entry
-                else:
-                    name, tipo = entry, None
-                if create_institution(
-                    base, org, name, facility_type_label, tipo, municipio
-                ):
-                    asic_created += 1
-                    created += 1
-                else:
-                    skipped += 1
+    asic_names = list(dict.fromkeys([*descriptions, *INSTITUTIONS, *directory_by_asic]))
+    totals = {
+        "created": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "soft_deleted": 0,
+        "conflicts": 0,
+    }
+    warnings = []
 
-        log(f"  {asic_name}: {asic_created} instituciones registradas")
+    for asic_name in asic_names:
+        org = organizations.get(asic_name)
+        if org is None:
+            log(f"  {asic_name}: se omite, no está declarado en tachira_asics.py")
+            continue
+
+        counts = {
+            "created": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "soft_deleted": 0,
+            "conflicts": 0,
+        }
+
+        create_legacy_institutions(base, org, asic_name, descriptions, counts)
+
+        asic_candidates = candidates[org.id]
+        for record in directory_by_asic[asic_name]:
+            counts[
+                upsert_consultorio(base, org, record, asic_candidates, counts, warnings)
+            ] += 1
+
+        for key, value in counts.items():
+            totals[key] += value
+
+        log(
+            f"  {asic_name}: {counts['created']} creados, "
+            f"{counts['updated']} actualizados, {counts['unchanged']} sin cambios, "
+            f"{counts['soft_deleted']} duplicados eliminados, "
+            f"{counts['conflicts']} conflictos"
+        )
 
     log(
-        f"Seed de instituciones Táchira completado: {created} creadas, "
-        f"{skipped} ya existían, en {len(INSTITUTIONS)} ASIC"
+        f"Seed de instituciones Táchira completado: {totals['created']} creados, "
+        f"{totals['updated']} actualizados, {totals['unchanged']} sin cambios, "
+        f"{totals['soft_deleted']} duplicados eliminados, "
+        f"{totals['conflicts']} conflictos, en {len(asic_names)} ASIC"
     )
+
+    if warnings:
+        log(f"\nAdvertencias ({len(warnings)}):")
+        for warning in warnings:
+            log(f"  - {warning}")
 
 
 if __name__ == "__main__":
