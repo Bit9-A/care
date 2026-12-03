@@ -37,11 +37,18 @@ columna ACTIVO/INACTIVO del directorio decide el ``is_active`` de sus filas.
 Los nombres existentes tampoco se reescriben; las filas nuevas se crean con la
 ortografía del directorio.
 
-Los horarios se guardan con la convención documentada del directorio: los
-rangos aplican de lunes a viernes (0-4) porque la planilla no indica días, y
-"24 HORAS" se marca como ``is_24_hours`` los 7 días. Los horarios que la
-planilla no estructura ('texto') y los inactivos ('cerrado') no generan filas:
-el texto original se conserva en ``extensions``.
+Los horarios se guardan con la convención del directorio: los rangos aplican de
+lunes a viernes y sábado/domingo se registran explícitamente como cerrados, para
+que la semana quede completa (la API exige los 7 días y el formulario envía 7).
+"24 HORAS" se marca como ``is_24_hours`` los 7 días. Los horarios que la planilla
+no estructura ('texto') y los inactivos ('cerrado') no generan filas: el texto
+original se conserva en ``extensions``.
+
+Deuda conocida: los duplicados que marcó una ejecución anterior de este seed
+conservan sus filas de ``FacilityWorkingHours``, porque el soft delete no
+cascadea. No afecta a la aplicación (todo se lee por ``facility.working_hours``)
+pero ensucia consultas directas. Ver
+``docs/superpowers/specs/2026-12-02-tachira-seed-directory-2026.md``.
 
 Uso:
     python manage.py load_fixtures --path care/fixtures/scripts/tachira_instituciones.py
