@@ -54,22 +54,20 @@ def _close_assignments(assignment_ids: list[int], *, now, user) -> None:
 def _ensure_person_available(
     *, person: ResponsiblePerson, target: Any, target_field: TargetField
 ) -> None:
-    other_active = (
+    other_active_exists = (
         ResponsibleAssignment.objects.filter(
             person=person,
             is_active=True,
             **{f"{target_field}__isnull": False},
         )
         .exclude(**{target_field: target})
-        .select_related(target_field)
-        .first()
+        .exists()
     )
-    if other_active is not None:
-        other_entity = getattr(other_active, target_field)
+    if other_active_exists:
         entity_label = "ASIC" if target_field == "organization" else "facility"
         msg = (
             f"Person with cédula {person.cedula} is already the active "
-            f"responsible for another {entity_label} ({other_entity.name})."
+            f"responsible for another {entity_label}."
         )
         raise ValidationError(msg)
 
@@ -111,6 +109,31 @@ def _upsert_responsible_person(
                 raise
 
     _ensure_person_available(person=person, target=target, target_field=target_field)
+
+    personal_fields = (
+        "first_name",
+        "second_name",
+        "first_surname",
+        "second_surname",
+        "phone_number",
+        "email",
+    )
+    has_personal_changes = any(
+        getattr(person, field_name) != fields[field_name]
+        for field_name in personal_fields
+    )
+    if not has_personal_changes:
+        return person
+
+    if (
+        not getattr(user, "is_superuser", False)
+        and person.assignments.exclude(**{target_field: target}).exists()
+    ):
+        msg = (
+            "You do not have permission to modify personal details of a "
+            "responsible person associated with another organization or facility."
+        )
+        raise ValidationError(msg)
 
     person.first_name = fields["first_name"]
     person.second_name = fields["second_name"]
@@ -156,7 +179,8 @@ def sync_entity_responsible(
         with transaction.atomic():
             # Lock the target entity row first so concurrent updates to the same
             # target serialize cleanly and avoid assignment-level deadlocks.
-            target.__class__.objects.select_for_update().get(pk=target.pk)
+            # Use _base_manager so a concurrent soft-delete does not raise DoesNotExist.
+            target.__class__._base_manager.select_for_update().get(pk=target.pk)  # noqa: SLF001
 
             # Lock only ResponsibleAssignment rows (no JOIN to ResponsiblePerson)
             # so outgoing person rows are never locked before incoming ones.
@@ -226,6 +250,32 @@ def deactivate_organization_responsible(
 ) -> None:
     sync_organization_responsible(
         organization=organization,
+        responsible_data=None,
+        user=user,
+    )
+
+
+def sync_facility_responsible(
+    *,
+    facility: Any,
+    responsible_data: Any | None,
+    user: Any,
+) -> ResponsibleAssignment | None:
+    return sync_entity_responsible(
+        target=facility,
+        target_field="facility",
+        responsible_data=responsible_data,
+        user=user,
+    )
+
+
+def deactivate_facility_responsible(
+    *,
+    facility: Any,
+    user: Any,
+) -> None:
+    sync_facility_responsible(
+        facility=facility,
         responsible_data=None,
         user=user,
     )

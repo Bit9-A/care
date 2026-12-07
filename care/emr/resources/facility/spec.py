@@ -36,6 +36,10 @@ from care.emr.resources.invoice.default_expression_evaluator import (
 )
 from care.emr.resources.organization.spec import OrganizationReadSpec
 from care.emr.resources.permissions import FacilityPermissionsMixin
+from care.emr.resources.responsible.spec import (
+    ResponsibleReadSpec,
+    ResponsibleWriteSpec,
+)
 from care.facility.models import (
     CLASSIFIED_FACILITY_TYPES,
     FACILITY_CLASSIFICATION_ID_BY_LABEL,
@@ -246,6 +250,7 @@ class FacilityInvoiceExpressionSpec(BaseModel):
 
 
 class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
+    __exclude__ = ["geo_organization", "responsible"]
     geo_organization: UUID4
     features: list[int]
     print_templates: list[PrintTemplate] = []
@@ -253,6 +258,7 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
     # None means "not provided" (leave rows untouched on update), [] means an
     # explicit clear.
     working_hours: list[FacilityWorkingHoursSpec] | None = None
+    responsible: ResponsibleWriteSpec | None = None
 
     @field_validator("working_hours")
     @classmethod
@@ -386,6 +392,9 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
             obj._working_hours = [  # noqa: SLF001
                 entry.to_row() for entry in self.working_hours
             ]
+        if "responsible" in self.model_fields_set:
+            obj._responsible_set = True  # noqa: SLF001
+            obj._responsible_data = self.responsible  # noqa: SLF001
 
 
 class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
@@ -422,8 +431,32 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
             mapping["created_by"] = model_from_cache(UserSpec, id=obj.created_by_id)
 
 
+class FacilityResponsibleReadSpec(FacilityReadSpec):
+    responsible: ResponsibleReadSpec | None = None
+
+    @classmethod
+    def perform_extra_serialization(cls, mapping, obj):
+        super().perform_extra_serialization(mapping, obj)
+        active_assignments = getattr(obj, "_active_responsible_assignments", None)
+        if active_assignments is not None:
+            assignment = active_assignments[0] if active_assignments else None
+        elif obj.pk:
+            assignment = (
+                obj.responsible_assignments.filter(is_active=True)
+                .select_related("person")
+                .first()
+            )
+        else:
+            assignment = None
+        mapping["responsible"] = (
+            ResponsibleReadSpec.from_assignment(assignment)
+            if assignment is not None
+            else None
+        )
+
+
 class FacilityRetrieveSpec(
-    ExtensionRetrieveRenderer, FacilityReadSpec, FacilityPermissionsMixin
+    ExtensionRetrieveRenderer, FacilityResponsibleReadSpec, FacilityPermissionsMixin
 ):
     flags: list[str] = []
     discount_codes: list[dict] = []

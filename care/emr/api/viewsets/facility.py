@@ -2,7 +2,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.http import Http404, HttpResponse
 from django.utils import timezone
 from django.utils.decorators import method_decorator
@@ -24,6 +24,7 @@ from care.emr.models.facility_config import FacilityMonetoryConfig
 from care.emr.models.inventory_item import InventoryItem
 from care.emr.models.location import FacilityLocation
 from care.emr.models.organization import FacilityOrganizationUser, OrganizationUser
+from care.emr.models.responsible import ResponsibleAssignment
 from care.emr.resources.facility.spec import (
     FacilityCreateSpec,
     FacilityInvoiceExpressionSpec,
@@ -31,9 +32,11 @@ from care.emr.resources.facility.spec import (
     FacilityMonetaryCodeSpec,
     FacilityPublicRetrieveSpec,
     FacilityReadSpec,
+    FacilityResponsibleReadSpec,
     FacilityRetrieveSpec,
 )
 from care.emr.resources.inventory.inventory_item.spec import InventoryItemRetrieveSpec
+from care.emr.resources.responsible.spec import ResponsibleAssignmentHistorySpec
 from care.emr.resources.user.spec import PublicUserReadSpec, UserRetrieveSpec, UserSpec
 from care.emr.services.controlled_pharmacy import (
     export_controlled_ledger_csv,
@@ -42,6 +45,10 @@ from care.emr.services.controlled_pharmacy import (
     serialize_controlled_ledger_row,
 )
 from care.emr.services.inventory_write_off import write_off_inventory_item
+from care.emr.services.responsible import (
+    deactivate_facility_responsible,
+    sync_facility_responsible,
+)
 from care.facility.models import (
     Facility,
     FacilityFeature,
@@ -395,13 +402,39 @@ class FacilityFilterOptionsMixin:
 class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
     database_model = Facility
     pydantic_model = FacilityCreateSpec
-    pydantic_read_model = FacilityReadSpec
+    pydantic_read_model = FacilityResponsibleReadSpec
     pydantic_retrieve_model = FacilityRetrieveSpec
     filterset_class = FacilityFilters
     filter_backends = [DjangoFilterBackend]
 
+    def get_read_pydantic_model(self):
+        request = getattr(self, "request", None)
+        if request is not None and getattr(request.user, "is_alternative_login", False):
+            return FacilityReadSpec
+        return super().get_read_pydantic_model()
+
+    def get_retrieve_pydantic_model(self):
+        request = getattr(self, "request", None)
+        if request is not None and getattr(request.user, "is_alternative_login", False):
+            return FacilityReadSpec
+        return super().get_retrieve_pydantic_model()
+
     def get_queryset(self):
-        qs = super().get_queryset().prefetch_related("specialties", "working_hours")
+        qs = (
+            super()
+            .get_queryset()
+            .prefetch_related(
+                "specialties",
+                "working_hours",
+                Prefetch(
+                    "responsible_assignments",
+                    queryset=ResponsibleAssignment.objects.filter(
+                        is_active=True
+                    ).select_related("person"),
+                    to_attr="_active_responsible_assignments",
+                ),
+            )
+        )
         if self.request.user.is_superuser:
             return qs
         organization_ids = list(
@@ -450,6 +483,17 @@ class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
             if specialty_ids is not None:
                 instance.specialties.set(specialty_ids)
             self._sync_working_hours(instance)
+            if (
+                getattr(instance, "_responsible_set", False)
+                and instance._responsible_data is not None  # noqa: SLF001
+            ):
+                sync_facility_responsible(
+                    facility=instance,
+                    responsible_data=instance._responsible_data,  # noqa: SLF001
+                    user=self.request.user,
+                )
+            else:
+                instance._active_responsible_assignments = []  # noqa: SLF001
 
     def perform_update(self, instance):
         specialty_ids = getattr(instance, "_specialty_ids", None)
@@ -458,6 +502,20 @@ class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
             if specialty_ids is not None:
                 instance.specialties.set(specialty_ids)
             self._sync_working_hours(instance, replace=True)
+            if getattr(instance, "_responsible_set", False):
+                sync_facility_responsible(
+                    facility=instance,
+                    responsible_data=instance._responsible_data,  # noqa: SLF001
+                    user=self.request.user,
+                )
+
+    def perform_destroy(self, instance):
+        with transaction.atomic():
+            deactivate_facility_responsible(
+                facility=instance,
+                user=self.request.user,
+            )
+            super().perform_destroy(instance)
 
     def authorize_create(self, instance):
         if not AuthorizationController.call("can_create_facility", self.request.user):
@@ -472,6 +530,41 @@ class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
     def authorize_destroy(self, instance):
         if not self.request.user.is_superuser:
             raise PermissionDenied("Only Super Admins can delete Facilities")
+
+    @action(detail=True, methods=["GET"])
+    def responsible_history(self, request, *args, **kwargs):
+        if getattr(request.user, "is_alternative_login", False):
+            raise PermissionDenied(
+                "You do not have permission to view facility responsible history"
+            )
+        facility = self.get_object()
+        if not request.user.is_superuser and not AuthorizationController.call(
+            "can_update_facility_obj", request.user, facility
+        ):
+            raise PermissionDenied(
+                "You do not have permission to view facility responsible history"
+            )
+        queryset = (
+            ResponsibleAssignment.objects.filter(facility=facility)
+            .select_related("person")
+            .order_by("-is_active", "-started_at", "-id")
+        )
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            results = [
+                ResponsibleAssignmentHistorySpec.from_assignment(assignment).model_dump(
+                    mode="json"
+                )
+                for assignment in page
+            ]
+            return self.get_paginated_response(results)
+        results = [
+            ResponsibleAssignmentHistorySpec.from_assignment(assignment).model_dump(
+                mode="json"
+            )
+            for assignment in queryset
+        ]
+        return Response({"results": results})
 
     @method_decorator(parser_classes([MultiPartParser]))
     @action(methods=["POST", "DELETE"], detail=True)
