@@ -2,7 +2,7 @@ from enum import Enum
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Prefetch, Q
 from django_filters import rest_framework as filters
 from drf_spectacular.utils import extend_schema
 from pydantic import UUID4, BaseModel
@@ -13,6 +13,7 @@ from rest_framework.settings import api_settings
 
 from care.emr.api.viewsets.base import EMRModelReadOnlyViewSet, EMRModelViewSet
 from care.emr.models.organization import Organization, OrganizationUser
+from care.emr.models.responsible import ResponsibleAssignment
 from care.emr.resources.organization.organization_user_spec import (
     OrganizationUserReadSpec,
     OrganizationUserUpdateSpec,
@@ -20,12 +21,18 @@ from care.emr.resources.organization.organization_user_spec import (
 )
 from care.emr.resources.organization.spec import (
     OrganizationReadSpec,
+    OrganizationResponsibleReadSpec,
     OrganizationRetrieveSpec,
     OrganizationTypeChoices,
     OrganizationUpdateSpec,
     OrganizationWriteSpec,
+    ResponsibleAssignmentHistorySpec,
 )
 from care.emr.resources.role.spec import RoleReadSpec
+from care.emr.services.responsible import (
+    deactivate_organization_responsible,
+    sync_organization_responsible,
+)
 from care.security.authorization import AuthorizationController
 from care.security.models import PermissionModel, RoleModel, RolePermission
 from care.security.permissions.organization import OrganizationPermissions
@@ -82,7 +89,7 @@ class OrganizationManagingOrganizationRequest(BaseModel):
 class OrganizationViewSet(EMRModelViewSet):
     database_model = Organization
     pydantic_model = OrganizationWriteSpec
-    pydantic_read_model = OrganizationReadSpec
+    pydantic_read_model = OrganizationResponsibleReadSpec
     pydantic_update_model = OrganizationUpdateSpec
     pydantic_retrieve_model = OrganizationRetrieveSpec
     filterset_class = OrganizationFilter
@@ -138,10 +145,16 @@ class OrganizationViewSet(EMRModelViewSet):
             )
 
     def authorize_update(self, request_obj, model_instance):
+        if request_obj.org_type.value != model_instance.org_type:
+            raise PermissionDenied("Organization Type cannot be changed")
+
         if self.request.user.is_superuser:
             return
 
         if model_instance.org_type in [
+            OrganizationTypeChoices.govt.value,
+            OrganizationTypeChoices.role.value,
+        ] or request_obj.org_type.value in [
             OrganizationTypeChoices.govt.value,
             OrganizationTypeChoices.role.value,
         ]:
@@ -186,9 +199,69 @@ class OrganizationViewSet(EMRModelViewSet):
             )
         return True
 
+    def get_read_pydantic_model(self):
+        request = getattr(self, "request", None)
+        if request is not None and getattr(request.user, "is_alternative_login", False):
+            return OrganizationReadSpec
+        return super().get_read_pydantic_model()
+
+    def handle_create(self, request_data):
+        clean_data = self.clean_create_data(request_data)
+        context = {"is_create": True, **self.get_serializer_create_context()}
+        instance = self.pydantic_model.model_validate(
+            clean_data,
+            context=context,
+        )
+        instance._context = context  # noqa: SLF001
+        self.validate_data(instance, None)
+        self.authorize_create(instance)
+        with transaction.atomic():
+            model_instance = instance.de_serialize()
+            self.perform_create(model_instance)
+            if instance.responsible is not None:
+                sync_organization_responsible(
+                    organization=model_instance,
+                    responsible_data=instance.responsible,
+                    user=self.request.user,
+                )
+            else:
+                model_instance._active_responsible_assignments = []  # noqa: SLF001
+        return self.get_retrieve_pydantic_model().serialize(model_instance).to_json()
+
+    def handle_update(self, instance, request_data):
+        clean_data = self.clean_update_data(request_data)
+        pydantic_model = self.get_update_pydantic_model()
+        context = {
+            "is_update": True,
+            "object": instance,
+            **self.get_serializer_update_context(),
+        }
+        serializer_obj = pydantic_model.model_validate(
+            clean_data,
+            context=context,
+        )
+        serializer_obj._context = context  # noqa: SLF001
+        self.validate_data(serializer_obj, instance)
+        self.authorize_update(serializer_obj, instance)
+        partial = getattr(self, "partial", False)
+        with transaction.atomic():
+            model_instance = serializer_obj.de_serialize(obj=instance, partial=partial)
+            self.perform_update(model_instance)
+            if "responsible" in serializer_obj.model_fields_set:
+                sync_organization_responsible(
+                    organization=model_instance,
+                    responsible_data=serializer_obj.responsible,
+                    user=self.request.user,
+                )
+        return self.get_retrieve_pydantic_model().serialize(model_instance).to_json()
+
     def perform_destroy(self, instance):
         parent = instance.parent
         with transaction.atomic():
+            deactivate_organization_responsible(
+                organization=instance,
+                user=self.request.user,
+            )
             OrganizationUser.objects.filter(organization=instance).delete()
             instance.deleted = True
             instance.updated_by = self.request.user
@@ -204,7 +277,19 @@ class OrganizationViewSet(EMRModelViewSet):
 
     def get_queryset(self):
         queryset = (
-            super().get_queryset().select_related("parent").order_by("created_date")
+            super()
+            .get_queryset()
+            .select_related("parent")
+            .prefetch_related(
+                Prefetch(
+                    "responsible_assignments",
+                    queryset=ResponsibleAssignment.objects.filter(
+                        is_active=True
+                    ).select_related("person"),
+                    to_attr="_active_responsible_assignments",
+                )
+            )
+            .order_by("created_date")
         )
         if self.action == "retrieve":
             obj = get_object_or_404(
@@ -246,13 +331,54 @@ class OrganizationViewSet(EMRModelViewSet):
             "get_accessible_organizations", queryset, self.request.user
         )
 
+    @action(detail=True, methods=["GET"])
+    def responsible_history(self, request, *args, **kwargs):
+        organization = self.get_object()
+        if not request.user.is_superuser and not AuthorizationController.call(
+            "can_manage_organization_obj", request.user, organization
+        ):
+            raise PermissionDenied(
+                "User does not have the required permissions to view responsible history"
+            )
+        queryset = (
+            ResponsibleAssignment.objects.filter(organization=organization)
+            .select_related("person")
+            .order_by("-is_active", "-started_at", "-id")
+        )
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            results = [
+                ResponsibleAssignmentHistorySpec.from_assignment(assignment).model_dump(
+                    mode="json"
+                )
+                for assignment in page
+            ]
+            return self.get_paginated_response(results)
+        results = [
+            ResponsibleAssignmentHistorySpec.from_assignment(assignment).model_dump(
+                mode="json"
+            )
+            for assignment in queryset
+        ]
+        return Response({"results": results})
+
     @action(detail=False, methods=["GET"])
     def mine(self, request, *args, **kwargs):
         """
         Get organizations that are directly attached to the given user
         """
-        orgusers = OrganizationUser.objects.filter(user=request.user).select_related(
-            "organization"
+        orgusers = (
+            OrganizationUser.objects.filter(user=request.user)
+            .select_related("organization")
+            .prefetch_related(
+                Prefetch(
+                    "organization__responsible_assignments",
+                    queryset=ResponsibleAssignment.objects.filter(
+                        is_active=True
+                    ).select_related("person"),
+                    to_attr="_active_responsible_assignments",
+                )
+            )
         )
         data = [
             self.get_read_pydantic_model().serialize(orguser.organization).to_json()

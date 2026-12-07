@@ -1,3 +1,6 @@
+from datetime import datetime, time
+from unittest import mock
+
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -22,8 +25,41 @@ def open_day(day_of_week):
     }
 
 
+def split_day(day_of_week):
+    # Split shift ("jornada partida"): 08:00-12:00 and 13:00-16:00.
+    return {
+        "day_of_week": day_of_week,
+        "is_closed": False,
+        "is_24_hours": False,
+        "open_time": "08:00",
+        "close_time": "12:00",
+        "open_time_2": "13:00",
+        "close_time_2": "16:00",
+    }
+
+
 def seven_open_days():
     return [open_day(day) for day in range(7)]
+
+
+def seven_split_days():
+    return [split_day(day) for day in range(7)]
+
+
+# Claves que enviaba el cliente antes de existir la jornada partida.
+LEGACY_HOURS_FIELDS = (
+    "day_of_week",
+    "is_closed",
+    "is_24_hours",
+    "open_time",
+    "close_time",
+)
+
+
+def legacy_five_field_week():
+    return [
+        {key: day[key] for key in LEGACY_HOURS_FIELDS} for day in seven_split_days()
+    ]
 
 
 def mixed_week():
@@ -148,6 +184,67 @@ class TestFacilityWorkingHoursSpecValidation(FacilityPayloadMixin, CareAPITestBa
         with self.assertRaises(PydanticValidationError):
             self.validate(working_hours=days)
 
+    def test_accepts_split_shift(self):
+        days = seven_open_days()
+        days[0] = split_day(0)
+        spec = self.validate(working_hours=days)
+        monday = spec.working_hours[0]
+        self.assertEqual(monday.open_time, time(8, 0))
+        self.assertEqual(monday.close_time, time(12, 0))
+        self.assertEqual(monday.open_time_2, time(13, 0))
+        self.assertEqual(monday.close_time_2, time(16, 0))
+
+    def test_accepts_second_range_touching_first(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time_2": "17:00", "close_time_2": "19:00"}
+        self.validate(working_hours=days)
+
+    def test_rejects_second_range_without_close(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time_2": "13:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("Both times of the second range are required", str(ctx.exception))
+
+    def test_rejects_second_range_without_open(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "close_time_2": "16:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("Both times of the second range are required", str(ctx.exception))
+
+    def test_rejects_second_range_overlapping_first(self):
+        # First range ends at 17:00, the second one starts inside it.
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time_2": "16:00", "close_time_2": "19:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("cannot start before the first one ends", str(ctx.exception))
+
+    def test_rejects_second_range_before_first(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time_2": "06:00", "close_time_2": "07:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("cannot start before the first one ends", str(ctx.exception))
+
+    def test_rejects_second_range_closing_before_opening(self):
+        days = seven_open_days()
+        days[0] = {**split_day(0), "open_time_2": "14:00", "close_time_2": "13:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn(
+            "Second range closing time must be after its opening time",
+            str(ctx.exception),
+        )
+
+    def test_rejects_closed_day_with_second_range(self):
+        days = seven_open_days()
+        days[0] = {"day_of_week": 0, "is_closed": True, "open_time_2": "13:00"}
+        with self.assertRaises(PydanticValidationError) as ctx:
+            self.validate(working_hours=days)
+        self.assertIn("cannot have opening and closing times", str(ctx.exception))
+
 
 class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
     def setUp(self):
@@ -190,6 +287,8 @@ class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
                 "is_24_hours": False,
                 "open_time": "08:00",
                 "close_time": "17:00",
+                "open_time_2": None,
+                "close_time_2": None,
             },
         )
 
@@ -222,6 +321,93 @@ class TestFacilityWorkingHoursAPI(FacilityPayloadMixin, CareAPITestBase):
         response = self.create_facility(working_hours=days)
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("exactly 7 days", str(response.data))
+
+    def test_create_persists_split_shift(self):
+        response = self.create_facility(working_hours=seven_split_days())
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        facility = Facility.objects.get(external_id=response.data["id"])
+        monday = facility.working_hours.get(day_of_week=0)
+        self.assertEqual(monday.open_time.strftime("%H:%M"), "08:00")
+        self.assertEqual(monday.close_time.strftime("%H:%M"), "12:00")
+        self.assertEqual(monday.open_time_2.strftime("%H:%M"), "13:00")
+        self.assertEqual(monday.close_time_2.strftime("%H:%M"), "16:00")
+
+        detail = self.client.get(self.facility_detail_url(response.data["id"]))
+        self.assertEqual(detail.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail.data["working_hours"][0]["open_time_2"], "13:00")
+        self.assertEqual(detail.data["working_hours"][0]["close_time_2"], "16:00")
+
+    def test_read_returns_null_second_range_when_absent(self):
+        created = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        monday = created.data["working_hours"][0]
+        self.assertIsNone(monday["open_time_2"])
+        self.assertIsNone(monday["close_time_2"])
+
+    def test_patch_replaces_hours_with_split_shift(self):
+        created = self.create_facility(working_hours=seven_open_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        response = self.client.patch(
+            self.facility_detail_url(created.data["id"]),
+            self.facility_data(working_hours=seven_split_days()),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        facility = Facility.objects.get(external_id=created.data["id"])
+        self.assertEqual(facility.working_hours.count(), 7)
+        self.assertFalse(
+            facility.working_hours.exclude(open_time_2=time(13, 0)).exists()
+        )
+        self.assertFalse(
+            facility.working_hours.exclude(close_time_2=time(16, 0)).exists()
+        )
+        self.assertEqual(response.data["working_hours"][0]["open_time_2"], "13:00")
+
+    def test_patch_with_legacy_five_field_payload_clears_second_range(self):
+        # El payload anterior a las jornadas partidas sólo trae cinco claves.
+        # Como el PATCH reemplaza todas las filas, la segunda jornada se pierde:
+        # es el contrato del reemplazo total y la razón por la que el frontend
+        # tuvo que empezar a enviar los dos campos nuevos.
+        created = self.create_facility(working_hours=seven_split_days())
+        self.assertEqual(created.status_code, status.HTTP_200_OK)
+
+        response = self.client.patch(
+            self.facility_detail_url(created.data["id"]),
+            self.facility_data(working_hours=legacy_five_field_week()),
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [day["open_time_2"] for day in response.data["working_hours"]],
+            [None] * 7,
+        )
+
+        facility = Facility.objects.get(external_id=created.data["id"])
+        self.assertEqual(facility.working_hours.count(), 7)
+        self.assertFalse(
+            facility.working_hours.filter(open_time_2__isnull=False).exists()
+        )
+        monday = facility.working_hours.get(day_of_week=0)
+        self.assertEqual(monday.open_time.strftime("%H:%M"), "08:00")
+        self.assertEqual(monday.close_time.strftime("%H:%M"), "12:00")
+
+    def test_create_rejects_half_second_range(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time_2": "13:00"}
+        response = self.create_facility(working_hours=days)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("Both times of the second range are required", str(response.data))
+
+    def test_create_rejects_overlapping_second_range(self):
+        days = seven_open_days()
+        days[0] = {**open_day(0), "open_time_2": "16:00", "close_time_2": "19:00"}
+        response = self.create_facility(working_hours=days)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("cannot start before the first one ends", str(response.data))
 
     def test_update_replaces_all_rows(self):
         created = self.create_facility(working_hours=seven_open_days())
@@ -355,6 +541,8 @@ class TestPublicFacilityWorkingHours(CareAPITestBase):
                 "is_24_hours": False,
                 "open_time": "08:00",
                 "close_time": "17:00",
+                "open_time_2": None,
+                "close_time_2": None,
             },
         )
         friday = response.data["working_hours"][4]
@@ -414,3 +602,100 @@ class TestPublicFacilityWorkingHours(CareAPITestBase):
         response = self.client.get(self.detail_url(facility))
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class TestOpenNowWithSplitShift(CareAPITestBase):
+    """``?open_now`` must honour the second range of a split shift."""
+
+    def setUp(self):
+        super().setUp()
+        self.user = self.create_super_user()
+        self.client.force_authenticate(user=self.user)
+        self.base_url = reverse("facility-list")
+
+    def create_hours_facility(self, name):
+        return super().create_facility(
+            user=self.user,
+            name=name,
+            is_public=True,
+            facility_type=3,
+            pincode=3101,
+        )
+
+    def result_ids(self, response):
+        return [entry["id"] for entry in response.data["results"]]
+
+    @mock.patch("care.emr.api.viewsets.facility.timezone.localtime")
+    def test_open_now_matches_second_range(self, mock_localtime):
+        # 2026-12-01 is a Tuesday (ISO weekday 1); 14:00 falls only inside the
+        # second range 13:00-16:00.
+        mock_localtime.return_value = datetime(2026, 12, 1, 14, 0)
+        split = self.create_hours_facility("Split Shift Facility")
+        FacilityWorkingHours.objects.create(
+            facility=split,
+            day_of_week=1,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+            open_time_2=time(13, 0),
+            close_time_2=time(16, 0),
+        )
+        morning_only = self.create_hours_facility("Morning Only Facility")
+        FacilityWorkingHours.objects.create(
+            facility=morning_only,
+            day_of_week=1,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+        )
+
+        response = self.client.get(self.base_url, {"open_now": "true"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.result_ids(response), [str(split.external_id)])
+
+    @mock.patch("care.emr.api.viewsets.facility.timezone.localtime")
+    def test_open_now_excludes_split_shift_during_midday_gap(self, mock_localtime):
+        # 12:30 cae entre las dos jornadas: el establecimiento está cerrado.
+        # Sin este caso, un único rango 08:00-16:00 pasaría por "jornada partida".
+        mock_localtime.return_value = datetime(2026, 12, 1, 12, 30)
+        split = self.create_hours_facility("Split Shift Gap Facility")
+        FacilityWorkingHours.objects.create(
+            facility=split,
+            day_of_week=1,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+            open_time_2=time(13, 0),
+            close_time_2=time(16, 0),
+        )
+        continuous = self.create_hours_facility("Continuous Facility")
+        FacilityWorkingHours.objects.create(
+            facility=continuous,
+            day_of_week=1,
+            open_time=time(8, 0),
+            close_time=time(13, 0),
+        )
+
+        response = self.client.get(self.base_url, {"open_now": "true"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self.result_ids(response), [str(continuous.external_id)])
+        self.assertNotIn(str(split.external_id), self.result_ids(response))
+
+    @mock.patch("care.emr.api.viewsets.facility.timezone.localtime")
+    def test_open_now_excludes_facilities_without_rows_for_today(self, mock_localtime):
+        mock_localtime.return_value = datetime(2026, 12, 1, 14, 0)
+        no_rows = self.create_hours_facility("No Hours Facility")
+        other_day = self.create_hours_facility("Other Day Facility")
+        FacilityWorkingHours.objects.create(
+            facility=other_day,
+            day_of_week=0,
+            open_time=time(8, 0),
+            close_time=time(12, 0),
+        )
+
+        response = self.client.get(self.base_url, {"open_now": "true"})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["count"], 0)
+        ids = self.result_ids(response)
+        self.assertNotIn(str(no_rows.external_id), ids)
+        self.assertNotIn(str(other_day.external_id), ids)

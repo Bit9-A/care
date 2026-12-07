@@ -4,6 +4,11 @@ from pydantic import UUID4, model_validator
 
 from care.emr.models.organization import Organization
 from care.emr.resources.base import EMRResource
+from care.emr.resources.responsible.spec import (
+    ResponsibleAssignmentHistorySpec,  # noqa: F401
+    ResponsibleReadSpec,
+    ResponsibleWriteSpec,
+)
 from care.security.authorization import AuthorizationController
 
 
@@ -16,7 +21,7 @@ class OrganizationTypeChoices(str, Enum):
 
 class OrganizationBaseSpec(EMRResource):
     __model__ = Organization
-    __exclude__ = ["parent"]
+    __exclude__ = ["parent", "responsible"]
     id: str = None
     active: bool = True
     org_type: OrganizationTypeChoices
@@ -26,11 +31,32 @@ class OrganizationBaseSpec(EMRResource):
 
 
 class OrganizationUpdateSpec(OrganizationBaseSpec):
-    pass
+    responsible: ResponsibleWriteSpec | None = None
+
+    @model_validator(mode="after")
+    def validate_responsible_org_type(self):
+        if (
+            self.responsible is not None
+            and self.org_type != OrganizationTypeChoices.govt
+        ):
+            msg = "Responsible person can only be assigned to government (ASIC) organizations"
+            raise ValueError(msg)
+        return self
 
 
 class OrganizationWriteSpec(OrganizationBaseSpec):
     parent: UUID4 | None = None
+    responsible: ResponsibleWriteSpec | None = None
+
+    @model_validator(mode="after")
+    def validate_responsible_org_type(self):
+        if (
+            self.responsible is not None
+            and self.org_type != OrganizationTypeChoices.govt
+        ):
+            msg = "Responsible person can only be assigned to government (ASIC) organizations"
+            raise ValueError(msg)
+        return self
 
     @model_validator(mode="after")
     def validate_parent_organization(self):
@@ -62,7 +88,34 @@ class OrganizationReadSpec(OrganizationBaseSpec):
         mapping["parent"] = obj.get_parent_json()
 
 
-class OrganizationRetrieveSpec(OrganizationReadSpec):
+class OrganizationResponsibleReadSpec(OrganizationReadSpec):
+    responsible: ResponsibleReadSpec | None = None
+
+    @classmethod
+    def perform_extra_serialization(cls, mapping, obj):
+        super().perform_extra_serialization(mapping, obj)
+        if obj.org_type != OrganizationTypeChoices.govt.value:
+            mapping["responsible"] = None
+            return
+        active_assignments = getattr(obj, "_active_responsible_assignments", None)
+        if active_assignments is not None:
+            assignment = active_assignments[0] if active_assignments else None
+        elif obj.pk:
+            assignment = (
+                obj.responsible_assignments.filter(is_active=True)
+                .select_related("person")
+                .first()
+            )
+        else:
+            assignment = None
+        mapping["responsible"] = (
+            ResponsibleReadSpec.from_assignment(assignment)
+            if assignment is not None
+            else None
+        )
+
+
+class OrganizationRetrieveSpec(OrganizationResponsibleReadSpec):
     permissions: list[str] = []
     managing_organizations: list[dict] = []
 

@@ -36,6 +36,10 @@ from care.emr.resources.invoice.default_expression_evaluator import (
 )
 from care.emr.resources.organization.spec import OrganizationReadSpec
 from care.emr.resources.permissions import FacilityPermissionsMixin
+from care.emr.resources.responsible.spec import (
+    ResponsibleReadSpec,
+    ResponsibleWriteSpec,
+)
 from care.facility.models import (
     CLASSIFIED_FACILITY_TYPES,
     FACILITY_CLASSIFICATION_ID_BY_LABEL,
@@ -132,6 +136,8 @@ def _serialize_working_hours(facility) -> list[dict]:
             "is_24_hours": row.is_24_hours,
             "open_time": _format_time(row.open_time),
             "close_time": _format_time(row.close_time),
+            "open_time_2": _format_time(row.open_time_2),
+            "close_time_2": _format_time(row.close_time_2),
         }
         for row in facility.working_hours.all()
     ]
@@ -143,13 +149,21 @@ class FacilityWorkingHoursSpec(BaseModel):
     is_24_hours: bool = False
     open_time: time | None = None
     close_time: time | None = None
+    # Optional second range of a split shift ("jornada partida").
+    open_time_2: time | None = None
+    close_time_2: time | None = None
 
     @model_validator(mode="after")
     def validate_schedule(self):
         if self.is_closed and self.is_24_hours:
             raise ValueError("A day cannot be both closed and open 24 hours")
         if self.is_closed or self.is_24_hours:
-            if self.open_time is not None or self.close_time is not None:
+            if (
+                self.open_time is not None
+                or self.close_time is not None
+                or self.open_time_2 is not None
+                or self.close_time_2 is not None
+            ):
                 raise ValueError(
                     "Closed or 24 hour days cannot have opening and closing times"
                 )
@@ -158,9 +172,20 @@ class FacilityWorkingHoursSpec(BaseModel):
             raise ValueError("Opening and closing times are required for open days")
         if self.open_time >= self.close_time:
             raise ValueError("Closing time must be after opening time")
+        if (self.open_time_2 is None) != (self.close_time_2 is None):
+            raise ValueError("Both times of the second range are required")
+        if self.open_time_2 is not None:
+            if self.open_time_2 >= self.close_time_2:
+                raise ValueError(
+                    "Second range closing time must be after its opening time"
+                )
+            if self.open_time_2 < self.close_time:
+                raise ValueError(
+                    "The second range cannot start before the first one ends"
+                )
         return self
 
-    @field_serializer("open_time", "close_time")
+    @field_serializer("open_time", "close_time", "open_time_2", "close_time_2")
     def serialize_time(self, value: time | None) -> str | None:
         return _format_time(value)
 
@@ -171,6 +196,8 @@ class FacilityWorkingHoursSpec(BaseModel):
             "is_24_hours": self.is_24_hours,
             "open_time": self.open_time,
             "close_time": self.close_time,
+            "open_time_2": self.open_time_2,
+            "close_time_2": self.close_time_2,
         }
 
 
@@ -223,6 +250,7 @@ class FacilityInvoiceExpressionSpec(BaseModel):
 
 
 class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
+    __exclude__ = ["geo_organization", "responsible"]
     geo_organization: UUID4
     features: list[int]
     print_templates: list[PrintTemplate] = []
@@ -230,6 +258,7 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
     # None means "not provided" (leave rows untouched on update), [] means an
     # explicit clear.
     working_hours: list[FacilityWorkingHoursSpec] | None = None
+    responsible: ResponsibleWriteSpec | None = None
 
     @field_validator("working_hours")
     @classmethod
@@ -363,6 +392,9 @@ class FacilityCreateSpec(ExtensionValidator, FacilityBaseSpec):
             obj._working_hours = [  # noqa: SLF001
                 entry.to_row() for entry in self.working_hours
             ]
+        if "responsible" in self.model_fields_set:
+            obj._responsible_set = True  # noqa: SLF001
+            obj._responsible_data = self.responsible  # noqa: SLF001
 
 
 class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
@@ -399,8 +431,32 @@ class FacilityReadSpec(ExtensionListRenderer, FacilityBaseSpec):
             mapping["created_by"] = model_from_cache(UserSpec, id=obj.created_by_id)
 
 
+class FacilityResponsibleReadSpec(FacilityReadSpec):
+    responsible: ResponsibleReadSpec | None = None
+
+    @classmethod
+    def perform_extra_serialization(cls, mapping, obj):
+        super().perform_extra_serialization(mapping, obj)
+        active_assignments = getattr(obj, "_active_responsible_assignments", None)
+        if active_assignments is not None:
+            assignment = active_assignments[0] if active_assignments else None
+        elif obj.pk:
+            assignment = (
+                obj.responsible_assignments.filter(is_active=True)
+                .select_related("person")
+                .first()
+            )
+        else:
+            assignment = None
+        mapping["responsible"] = (
+            ResponsibleReadSpec.from_assignment(assignment)
+            if assignment is not None
+            else None
+        )
+
+
 class FacilityRetrieveSpec(
-    ExtensionRetrieveRenderer, FacilityReadSpec, FacilityPermissionsMixin
+    ExtensionRetrieveRenderer, FacilityResponsibleReadSpec, FacilityPermissionsMixin
 ):
     flags: list[str] = []
     discount_codes: list[dict] = []
