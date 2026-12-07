@@ -19,6 +19,9 @@ class ProductKnowledge(SlugBaseModel):
     definitional = models.JSONField(default=dict, null=True, blank=True)
     base_unit = models.JSONField(default=dict, null=True, blank=True)
     min_stock = models.PositiveIntegerField(null=True, blank=True)
+    concentration = models.CharField(max_length=255, null=True, blank=True)
+    presentation = models.CharField(max_length=255, null=True, blank=True)
+    spec_value = models.CharField(max_length=255, null=True, blank=True)
     control_type = models.CharField(
         max_length=64, null=True, blank=True, db_index=True
     )

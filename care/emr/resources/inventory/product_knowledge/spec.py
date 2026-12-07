@@ -102,6 +102,9 @@ class BaseProductKnowledgeSpec(EMRResource):
     code: Coding | None = None
     base_unit: ValueSetBoundCoding[CARE_UCUM_UNITS.slug]
     min_stock: int | None = Field(default=None, ge=0, le=2147483647)
+    concentration: str | None = None
+    presentation: str | None = None
+    spec_value: str | None = None
     name: str
     names: list[ProductName] | None = None
     storage_guidelines: list[StorageGuideline] | None = None

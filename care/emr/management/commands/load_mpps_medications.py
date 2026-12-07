@@ -174,12 +174,10 @@ class Command(BaseCommand):
                             "base_unit": base_unit,
                             "min_stock": min_stock,
                             "control_type": control_type,
+                            # El código local/MPPS vive en alternate_identifier.
+                            # `code` se reserva para ATC (ver
+                            # load_mpps_catalogo_oficial).
                             "alternate_identifier": alt_id,
-                            "code": {
-                                "code": alt_id,
-                                "display": name,
-                                "system": "https://mpps.gob.ve/cuadro-basico",
-                            },
                             "definitional": {
                                 "dosage_form": {
                                     "code": form_code,
