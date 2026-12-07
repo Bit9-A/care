@@ -34,6 +34,10 @@ class InventoryItemFilters(filters.FilterSet):
         field_name="product__expiration_date"
     )
     status = filters.CharFilter(lookup_expr="iexact")
+    product_type = filters.CharFilter(
+        field_name="product__product_knowledge__product_type",
+        lookup_expr="iexact",
+    )
     net_content_gt = filters.NumberFilter(field_name="net_content", lookup_expr="gt")
     low_stock = filters.BooleanFilter(method="filter_low_stock")
     include_children = DummyBooleanFilter()

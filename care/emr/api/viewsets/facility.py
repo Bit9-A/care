@@ -1,3 +1,4 @@
+from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -41,6 +42,7 @@ from care.emr.services.controlled_pharmacy import (
     get_controlled_stock_summary,
     serialize_controlled_ledger_row,
 )
+from care.emr.services.inventory_quick_receive import quick_receive_inventory
 from care.emr.services.inventory_write_off import write_off_inventory_item
 from care.facility.models import (
     Facility,
@@ -477,6 +479,65 @@ class FacilityViewSet(FacilityFilterOptionsMixin, EMRModelViewSet):
                 "inventory_item": InventoryItemRetrieveSpec.serialize(
                     updated_item
                 ).to_json(),
+            }
+        )
+
+    @action(methods=["POST"], detail=True, url_path="inventory/quick_receive")
+    def inventory_quick_receive(self, request, *args, **kwargs):
+        class QuickReceiveItemSpec(BaseModel):
+            product_knowledge: UUID4
+            quantity: int | None = Field(None, ge=1, le=2147483647)
+            pack_quantity: int | None = Field(None, ge=1, le=2147483647)
+            pack_size: int | None = Field(None, ge=1, le=2147483647)
+            lot_number: str | None = None
+            expiration_date: date | datetime | None = None
+            purchase_price: Decimal | None = Field(
+                None, ge=0, max_digits=20, decimal_places=6
+            )
+
+        class QuickReceiveSpec(BaseModel):
+            location: UUID4
+            order_name: str | None = None
+            supplier_name: str | None = None
+            supplier: UUID4 | None = None
+            note: str | None = None
+            items: list[QuickReceiveItemSpec] = Field(..., min_length=1)
+
+        facility = self.get_object()
+        payload = QuickReceiveSpec(**request.data)
+
+        location = get_object_or_404(
+            FacilityLocation,
+            external_id=payload.location,
+            facility=facility,
+        )
+        if not AuthorizationController.call(
+            "can_write_facility_external_supply_delivery", request.user, location
+        ) or not AuthorizationController.call(
+            "can_write_facility_product", request.user, facility
+        ):
+            raise PermissionDenied(
+                "No tiene permiso para registrar ingresos de inventario en esta ubicación."
+            )
+
+        order, updated_items = quick_receive_inventory(
+            user=request.user,
+            facility=facility,
+            location=location,
+            items=[item.model_dump() for item in payload.items],
+            order_name=payload.order_name,
+            supplier_name=payload.supplier_name,
+            supplier_id=payload.supplier,
+            note=payload.note,
+        )
+        return Response(
+            {
+                "delivery_order_id": str(order.external_id),
+                "items_count": len(updated_items),
+                "inventory_items": [
+                    InventoryItemRetrieveSpec.serialize(item).to_json()
+                    for item in updated_items
+                ],
             }
         )
 

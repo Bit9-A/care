@@ -33,25 +33,33 @@ from care.utils.filters.null_filter import NullFilter
 from care.utils.shortcuts import get_object_or_404
 
 
-class TrigramFilter(filters.CharFilter):
+class ProductSearchFilter(filters.CharFilter):
     def filter(self, qs, value):
         queryset = qs
+        if not value:
+            return queryset
+        value = value.strip()
         if not value:
             return queryset
         return (
             queryset.annotate(
                 similarity=TrigramSimilarity(self.field_name, value),
             )
-            .filter(similarity__gt=0.1)
-            .order_by("-similarity")
+            .filter(
+                Q(name__icontains=value)
+                | Q(names_cache__icontains=value)
+                | Q(alternate_identifier__icontains=value)
+                | Q(similarity__gt=0.1)
+            )
+            .order_by("-similarity", "name")
         )
 
 
 class ProductKnowledgeFilters(filters.FilterSet):
     status = filters.CharFilter(lookup_expr="iexact")
     facility = DummyUUIDFilter()
-    name = TrigramFilter()
-    alternate_names = TrigramFilter(field_name="names_cache")
+    name = ProductSearchFilter()
+    alternate_names = ProductSearchFilter(field_name="names_cache")
     product_type = filters.CharFilter(lookup_expr="iexact")
     control_type = filters.CharFilter(lookup_expr="iexact")
     facility_is_null = NullFilter(field_name="facility")
@@ -179,14 +187,20 @@ class ProductKnowledgeViewSet(
             else:
                 queryset = queryset.filter(facility=facility)
             if self.request.GET.get("category"):
-                category = get_object_or_404(
-                    ResourceCategory.objects.only("id"),
-                    slug=self.request.GET.get("category"),
-                    facility=facility,
+                category_qs = ResourceCategory.objects.only("id").filter(
+                    slug=self.request.GET.get("category")
                 )
+                if include_instance:
+                    category_qs = category_qs.filter(
+                        Q(facility=facility) | Q(facility__isnull=True)
+                    )
+                else:
+                    category_qs = category_qs.filter(facility=facility)
+                category = get_object_or_404(category_qs)
                 if self.request.GET.get("include_children", "False").lower() == "true":
                     queryset = queryset.filter(
-                        category__parent_cache__overlap=[category.id]
+                        Q(category=category)
+                        | Q(category__parent_cache__overlap=[category.id])
                     )
                 else:
                     queryset = queryset.filter(category=category)
