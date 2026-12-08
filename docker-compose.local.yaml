@@ -38,3 +38,19 @@ services:
       - .:/app
     security_opt:
       - label=disable
+
+  indicators-scheduler:
+    image: care_local
+    env_file:
+      - ./docker/.local.env
+    entrypoint: ["bash", "scripts/indicators-cron.sh"]
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+    depends_on:
+      - db
+      - redis
+    volumes:
+      - .:/app
+    security_opt:
+      - label=disable
