@@ -54,6 +54,56 @@ pipenv run ruff check --fix . && pipenv run ruff format .
 - **Do not commit `.env`** or fixtures with real patient data.
 - **Python 3.13.x only** (`requires-python == "3.13.*"`).
 
+## Convención de commits (español, tono venezolano)
+
+**Todo commit de este repo se escribe en español — nunca en inglés** — con tono
+venezolano natural y profesional: tuteo, lenguaje llano, sin traducciones literales
+del inglés ni formalitos raros.
+
+Formato (Conventional Commits):
+
+```text
+tipo(ámbito): asunto corto que dice qué se hizo
+
+Cuerpo (obligatorio en cambios no triviales): el POR QUÉ del cambio, qué se
+consideró y cómo verificarlo. Líneas de máximo 72 caracteres, en español,
+con viñetas si ayuda.
+
+Pie (opcional):
+ref: #123
+BREAKING CAMBIO: qué rompe y cómo migrar
+```
+
+- **Tipo**: se mantiene en inglés y en minúscula (`feat` `fix` `docs` `style`
+  `refactor` `perf` `test` `build` `ci` `chore` `revert`) porque las herramientas
+  de changelog/lint lo esperan así; **todo lo demás va en español**.
+- **Ámbito (scope)**: módulo afectado en español y en minúscula —
+  `(usuarios)` `(establecimientos)` `(citas)` `(emr)` `(api)` `(indicadores)`.
+- **Asunto**: verbo al inicio, máximo 72 caracteres, sin punto final.
+- **Un commit = un cambio lógico.** Si mezcla dos cosas, se parte en dos commits.
+
+Ejemplos:
+
+```text
+✅ feat(establecimientos): agregar filtro múltiple por ASIC
+✅ fix(citas): evitar que se dupliquen cuando la red se cae y el usuario reintenta
+✅ refactor(usuarios): simplificar la validación de contraseña sin cambiar el comportamiento
+❌ feat: add multi filter for ASIC        ← en inglés, no va
+❌ fix: bug                               ← no se entiende nada
+❌ chore: cambios varios del día          ← demasiado vago
+```
+
+Ejemplo completo:
+
+```text
+fix(citas): evitar que se dupliquen cuando la red se cae y el usuario reintenta
+
+El formulario se enviaba dos veces si la conexión fallaba y le daban de
+nuevo al botón. Se agregó un token idempotente por creación de cita.
+
+ref: #482
+```
+
 ## Skills pack (OpenCode)
 
 Active: `core python` — re-activate with `skills-pack on core python` from this directory.
