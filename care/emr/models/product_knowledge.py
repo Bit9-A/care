@@ -1,3 +1,5 @@
+import unicodedata
+
 from django.db import models
 
 from care.emr.models.base import SlugBaseModel
@@ -50,5 +52,16 @@ class ProductKnowledge(SlugBaseModel):
                 parts.append(item.get("name"))
             else:
                 parts.append(getattr(item, "name", None))
-        self.names_cache = " ".join(str(p).strip() for p in parts if p)[:2048]
+        base = " ".join(str(p).strip() for p in parts if p)
+        ascii_folded = (
+            unicodedata.normalize("NFKD", base)
+            .encode("ascii", "ignore")
+            .decode("ascii")
+            .lower()
+        )
+        if ascii_folded and ascii_folded != base.lower():
+            combined = f"{base} {ascii_folded}"
+        else:
+            combined = base
+        self.names_cache = combined[:2048]
         super().save(*args, **kwargs)
