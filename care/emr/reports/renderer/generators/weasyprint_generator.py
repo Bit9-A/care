@@ -10,9 +10,17 @@ from django.conf import settings
 from django.http import HttpResponse
 from PIL import Image
 from pydantic import Field
-from weasyprint import CSS, HTML
-from weasyprint.text.fonts import FontConfiguration
-from weasyprint.urls import URLFetcher, URLFetcherResponse, iri_to_uri
+try:
+    from weasyprint import CSS, HTML
+    from weasyprint.text.fonts import FontConfiguration
+    from weasyprint.urls import URLFetcher, URLFetcherResponse, iri_to_uri
+except OSError:
+    CSS = None
+    HTML = None
+    FontConfiguration = None
+    URLFetcher = object
+    URLFetcherResponse = object
+    iri_to_uri = None
 
 from care.emr.reports.renderer.generators.base import BaseOptions, BaseOutputGenerator
 from care.emr.reports.renderer.resource_policy import (
