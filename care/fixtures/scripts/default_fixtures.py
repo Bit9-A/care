@@ -101,16 +101,24 @@ def load_fixtures(base):  # noqa: PLR0915, PLR0912
     log("Loading devices completed")
 
     roles = base.get_roles()
+    # Dev-only medical credentials for the doctor fixture user. These are
+    # synthetic test values, never real cédula/MPPS data.
+    doctor_credentials = {
+        "user_type": "doctor",
+        "cedula": "V-90000001",
+        "mpps_code": "MPPS-TEST-0001",
+        "doctor_medical_council_registration": "TEST-CM-0001",
+    }
     default_users = [
-        ("Médico", "care-doctor"),
-        ("Personal", "care-staff"),
-        ("Enfermero", "care-nurse"),
-        ("Administrador general", "care-admin"),
-        ("Voluntario", "care-volunteer"),
-        ("Administrador de Establecimiento", "care-fac-admin"),
+        ("Médico", "care-doctor", doctor_credentials),
+        ("Personal", "care-staff", {}),
+        ("Enfermero", "care-nurse", {}),
+        ("Administrador general", "care-admin", {}),
+        ("Voluntario", "care-volunteer", {}),
+        ("Administrador de Establecimiento", "care-fac-admin", {}),
     ]
     created_users = {}
-    for role_name, username in default_users:
+    for role_name, username, extra_fields in default_users:
         if role_name not in roles or role_name not in role_orgs:
             continue
         user = base.create_user(
@@ -124,6 +132,7 @@ def load_fixtures(base):  # noqa: PLR0915, PLR0912
             username=username,
             email=f"{username}@care.test",
             password=password,
+            **extra_fields,
         )
         created_users[role_name] = user
     log("Loading users completed")
@@ -190,7 +199,7 @@ def load_fixtures(base):  # noqa: PLR0915, PLR0912
     log(f"  {'Username':<25} {'Password':<15} {'Role'}")
     log("-" * 55)
     log(f"  {'admin':<25} {'admin':<15} {'Superuser'}")
-    for role_name, username in default_users:
+    for role_name, username, _ in default_users:
         log(f"  {username:<25} {password:<15} {role_name}")
     for user_def in MANAGING_ORG_USERS:
         if user_def["action"] == "create":
