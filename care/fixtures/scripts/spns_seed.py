@@ -5,10 +5,11 @@ demostración** (no crea pacientes ni citas):
 
     1. Organizaciones de rol (Personal, Médico, Enfermero, …)
     2. ASIC del Táchira como organizaciones de gobierno
-    3. Instituciones de salud como sedes, colgando de su ASIC
-    4. Dedupe de sedes: cero homónimos por ASIC (soft-delete + sufijo de tipo)
-    5. Departamentos y profesionales con agenda pública
-    6. Identificadores de paciente (cédula V/E) y etiquetas en español
+    3. Hospitales de referencia (con coordenadas para el mapa)
+    4. Instituciones de salud como sedes, colgando de su ASIC
+    5. Dedupe de sedes: cero homónimos por ASIC (soft-delete + sufijo de tipo)
+    6. Departamentos y profesionales con agenda pública
+    7. Identificadores de paciente (cédula V/E) y etiquetas en español
 
 Es idempotente: cada bloque salta lo que ya existe, así que se puede correr
 en cada despliegue sin duplicar nada.
@@ -24,6 +25,7 @@ from care.fixtures.scripts.tachira_dedupe import load_tachira_dedupe
 from care.fixtures.scripts.tachira_departamentos_profesionales import (
     load_tachira_departamentos_profesionales,
 )
+from care.fixtures.scripts.tachira_hospitals import load_tachira
 from care.fixtures.scripts.tachira_identificadores import load_identificadores_ve
 from care.fixtures.scripts.tachira_instituciones import load_tachira_institutions
 
@@ -59,22 +61,25 @@ def ensure_role_organizations(base):
 
 
 def load_spns_seed(base):
-    log("\n[1/6] Organizaciones de rol")
+    log("\n[1/7] Organizaciones de rol")
     ensure_role_organizations(base)
 
-    log("\n[2/6] Estructura: ASIC del Táchira")
+    log("\n[2/7] Estructura: ASIC del Táchira")
     load_tachira_asics(base)
 
-    log("\n[3/6] Sedes: instituciones de salud por ASIC")
+    log("\n[3/7] Sedes: hospitales de referencia")
+    load_tachira(base)
+
+    log("\n[4/7] Sedes: instituciones de salud por ASIC")
     load_tachira_institutions(base)
 
-    log("\n[4/6] Dedupe: cero nombres repetidos por ASIC")
+    log("\n[5/7] Dedupe: cero nombres repetidos por ASIC")
     load_tachira_dedupe(base)
 
-    log("\n[5/6] Personal: departamentos y profesionales")
+    log("\n[6/7] Personal: departamentos y profesionales")
     load_tachira_departamentos_profesionales(base)
 
-    log("\n[6/6] Identificadores de paciente (cédula V/E)")
+    log("\n[7/7] Identificadores de paciente (cédula V/E)")
     load_identificadores_ve(base)
 
     log("\n== Seed SPNS completo ==")

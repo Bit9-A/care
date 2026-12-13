@@ -13,8 +13,11 @@ aproximados y sirven para desarrollo; sustitúyelos por los valores
 oficiales antes de cualquier uso real.
 """
 
+from care.emr.models.organization import Organization
 from care.emr.resources.organization.spec import OrganizationTypeChoices
+from care.facility.models import Facility
 from care.fixtures.context import care_fixture_context
+from care.fixtures.scripts.tachira_asics import ensure_govt_chain
 
 GOVT = OrganizationTypeChoices.govt.value
 
@@ -67,26 +70,35 @@ def log(message):
     print(message)  # noqa: T201
 
 
-def load_tachira(base):
-    venezuela = base.create_organization(org_type=GOVT, name="Venezuela")
-    log("Organización Venezuela creada")
+def load_tachira(base, with_patients=False):
+    """Crea los hospitales de referencia de forma idempotente.
 
-    tachira = base.create_organization(
-        org_type=GOVT, parent=venezuela.id, name="Táchira"
-    )
-    log("Organización Táchira creada")
+    Los establecimientos se crean sin pacientes: este seed se usa en el
+    despliegue, donde no queremos datos de demostración.
+    """
+    tachira = ensure_govt_chain(base)
 
-    total_facilities = 0
-    total_patients = 0
-
+    created = 0
+    skipped = 0
     for municipality, (pincode, latitude, longitude) in MUNICIPALITIES.items():
-        geo = base.create_organization(
-            org_type=GOVT, parent=tachira.id, name=municipality
-        )
+        geo = Organization.objects.filter(
+            org_type=GOVT, name=municipality, parent=tachira
+        ).first()
+        if not geo:
+            base.create_organization(
+                org_type=GOVT, parent=tachira.external_id, name=municipality
+            )
+            geo = Organization.objects.get(
+                org_type=GOVT, name=municipality, parent=tachira
+            )
 
         for name, facility_type, address, phone in HOSPITALS[municipality]:
-            facility = base.create_facility(
-                geo.id,
+            if Facility.objects.filter(name=name).exists():
+                skipped += 1
+                continue
+
+            base.create_facility(
+                geo.external_id,
                 name=name,
                 facility_type=facility_type,
                 address=f"{address}, {municipality}, Táchira, Venezuela",
@@ -97,20 +109,12 @@ def load_tachira(base):
                 is_public=True,
                 description=f"Establecimiento de salud del municipio {municipality}, estado Táchira.",
             )
-            total_facilities += 1
+            created += 1
             log(f"  Hospital creado: {name} ({facility_type})")
 
-            for index in range(PATIENTS_PER_FACILITY):
-                base.create_patient(
-                    geo.id,
-                    address=f"{address}, {municipality}, Táchira",
-                    pincode=pincode,
-                )
-                total_patients += 1
-
     log(
-        f"Seed de Táchira completado: {len(MUNICIPALITIES)} municipios, "
-        f"{total_facilities} establecimientos, {total_patients} pacientes"
+        f"Seed de Táchira: {created} establecimientos creados, "
+        f"{skipped} ya existían"
     )
 
 
