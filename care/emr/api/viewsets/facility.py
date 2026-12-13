@@ -230,6 +230,31 @@ class SpecialtyFilter(Filter):
         )
 
 
+class HasSpecialtiesFilter(filters.BooleanFilter):
+    """Facilities that have at least one active, non-deleted specialty.
+
+    ``false`` (and an absent value) are no-ops, mirroring ``OpenNowFilter``.
+    Uses a correlated ``EXISTS`` rather than a join so a facility with several
+    specialties is not duplicated and pagination ``count`` stays exact without
+    ``.distinct()``. The default ``Specialty`` manager already drops soft-deleted
+    rows, so ``is_active`` is the only extra condition needed. An invalid value
+    (not ``true``/``false``) fails the form, is cleaned to ``None``, and is
+    ignored as if absent — a 200 no-op, matching ``OpenNowFilter``.
+    """
+
+    def filter(self, qs, value):
+        if not value:
+            return qs
+        return qs.filter(
+            Exists(
+                Specialty.objects.filter(
+                    facilities=OuterRef("pk"),
+                    is_active=True,
+                )
+            )
+        )
+
+
 class OpenNowFilter(filters.BooleanFilter):
     """Facilities open at the server's local time.
 
@@ -291,6 +316,7 @@ class FacilityFilters(filters.FilterSet):
     classification = IntegerMultiSelectFilter(field_name="classification")
     features = ArrayContainsFilter(field_name="features")
     specialties = SpecialtyFilter()
+    has_specialties = HasSpecialtiesFilter()
     organization = GeoOrganizationFilter()
     asics = GeoOrganizationsFilter()
     phone_number = CharFilter(field_name="phone_number", lookup_expr="iexact")

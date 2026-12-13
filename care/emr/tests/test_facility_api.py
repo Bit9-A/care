@@ -384,6 +384,88 @@ class TestAllFacilityViewSet(CareAPITestBase):
             sorted([str(self.facility.external_id), str(derma_facility.external_id)]),
         )
 
+    def test_filter_has_specialties(self):
+        self._hide_fixture_facility()
+        cardiology = Specialty.objects.create(name="Cardiology")
+        with_specialty = self._public_facility("Has Specialty")
+        with_specialty.specialties.add(cardiology)
+        without_specialty = self._public_facility("No Specialty")
+
+        response = self.client.get(self.base_url, {"has_specialties": "true"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._result_ids(response), [str(with_specialty.external_id)])
+        self.assertEqual(response.data["count"], 1)
+        self.assertNotIn(str(without_specialty.external_id), self._result_ids(response))
+
+    def test_filter_has_specialties_ignores_inactive(self):
+        self._hide_fixture_facility()
+        inactive = Specialty.objects.create(name="Retired Dept", is_active=False)
+        facility = self._public_facility("Only Inactive Specialty")
+        facility.specialties.add(inactive)
+
+        response = self.client.get(self.base_url, {"has_specialties": "true"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn(str(facility.external_id), self._result_ids(response))
+        self.assertEqual(response.data["count"], 0)
+
+    def test_filter_has_specialties_ignores_soft_deleted(self):
+        self._hide_fixture_facility()
+        specialty = Specialty.objects.create(name="Deleted Dept")
+        facility = self._public_facility("Only Deleted Specialty")
+        facility.specialties.add(specialty)
+        specialty.delete()
+
+        response = self.client.get(self.base_url, {"has_specialties": "true"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn(str(facility.external_id), self._result_ids(response))
+        self.assertEqual(response.data["count"], 0)
+
+    def test_filter_has_specialties_active_mixed_still_matches(self):
+        # A facility carrying an active specialty alongside inactive and
+        # soft-deleted rows must still match on the active one.
+        self._hide_fixture_facility()
+        active = Specialty.objects.create(name="Active Dept")
+        inactive = Specialty.objects.create(name="Inactive Dept", is_active=False)
+        retired = Specialty.objects.create(name="Retired Dept")
+        facility = self._public_facility("Mixed Specialties")
+        facility.specialties.add(active, inactive, retired)
+        retired.delete()
+
+        response = self.client.get(self.base_url, {"has_specialties": "true"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._result_ids(response), [str(facility.external_id)])
+
+    def test_filter_has_specialties_false_is_noop(self):
+        response = self.client.get(self.base_url, {"has_specialties": "false"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(str(self.facility.external_id), self._result_ids(response))
+
+    def test_filter_has_specialties_absent_is_noop(self):
+        cardiology = Specialty.objects.create(name="Cardiology Absent")
+        with_specialty = self._public_facility("Has Specialty Absent")
+        with_specialty.specialties.add(cardiology)
+
+        response = self.client.get(self.base_url)
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        ids = self._result_ids(response)
+        self.assertIn(str(self.facility.external_id), ids)
+        self.assertIn(str(with_specialty.external_id), ids)
+
+    def test_filter_has_specialties_invalid_is_noop(self):
+        # A garbage boolean fails the BooleanFilter form and is cleaned to
+        # ``None``, so the filter is treated as absent (no 400, no filtering):
+        # verified empirically, and identical to ``open_now`` below.
+        response = self.client.get(self.base_url, {"has_specialties": "abc"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(str(self.facility.external_id), self._result_ids(response))
+
+    def test_filter_open_now_invalid_is_noop(self):
+        # Sibling contract this mirrors: ``open_now`` with a garbage value is a
+        # 200 no-op, not a 400.
+        response = self.client.get(self.base_url, {"open_now": "abc"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIn(str(self.facility.external_id), self._result_ids(response))
+
     def test_filter_open_now(self):
         today = timezone.localtime().weekday()
         open_facility = self._public_facility("Open 24h")
